@@ -34,8 +34,6 @@ namespace fs = boost::filesystem;
 #include <stringutils.h>
 // local version of asmjit with warning suppression
 #include "asmjit_sane.h"
-#include <TlHelp32.h>
-#include <spdlog/spdlog.h>
 
 using namespace asmjit;
 using namespace usvfs::shared;
@@ -400,26 +398,6 @@ void InjectDLLEIP(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dllName,
   }
 }
 
-void InjectDLLRemoteThread(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFunction,
-                           LPCVOID userData, size_t userDataSize, bool skipInit)
-{
-  REGWORD stubAddress = WriteInjectionStub(processHandle, dllName, initFunction,
-                                           userData, userDataSize, skipInit, 0);
-
-  DWORD threadId      = 0UL;
-  HANDLE threadHandle = CreateRemoteThread(
-      processHandle, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(stubAddress),
-      nullptr, 0, &threadId);
-  if (threadHandle == nullptr) {
-    throw windows_error("failed to start remote thread");
-  }
-  ResumeThread(threadHandle);
-  spdlog::get("usvfs")->info("waiting for {0:x} to complete",
-                             GetThreadId(threadHandle));
-  ::WaitForSingleObject(threadHandle, 100);
-  ::CloseHandle(threadHandle);
-}
-
 void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dllName,
                           LPCSTR initFunction, LPCVOID userData, size_t userDataSize,
                           bool skipInit)
@@ -429,62 +407,11 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
     USVFS_THROW_EXCEPTION(file_not_found_error()
                           << ex_msg(string_cast<std::string>(dllName)));
   }
-  if (threadHandle == INVALID_HANDLE_VALUE) {
-#pragma message(                                                                       \
-    "doesn't seem to work as usvfs causes an exception in the first static initialization or pretty much on any function call. Because process is in different session? CRT related?")
-    /*
-    InjectDLLRemoteThread(processHandle, dllName,
-                 initFunction, userData, userDataSize, skipInit);
-                 */
-
-    DWORD pid       = GetProcessId(processHandle);
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    THREADENTRY32 threadInfo;
-    threadInfo.dwSize = sizeof(THREADENTRY32);
-    BOOL moreThreads  = Thread32First(snapshot, &threadInfo);
-    std::vector<HANDLE> threadHandles;
-    HANDLE injectThread = INVALID_HANDLE_VALUE;
-    FILETIME injectThreadTime;
-    spdlog::get("usvfs")->info("inject dll to process {0}", pid);
-    while (moreThreads) {
-      if (threadInfo.th32OwnerProcessID == pid) {
-        HANDLE thread = ::OpenThread(THREAD_ALL_ACCESS, FALSE, threadInfo.th32ThreadID);
-
-        if (thread != nullptr) {
-          DWORD suspCount = SuspendThread(thread);
-          if (suspCount == 0) {
-            FILETIME creationTime, exitTime, kernelTime, userTime;
-            ::GetThreadTimes(thread, &creationTime, &exitTime, &kernelTime, &userTime);
-
-            if ((injectThread == INVALID_HANDLE_VALUE) ||
-                (CompareFileTime(&creationTime, &injectThreadTime) < 0)) {
-              spdlog::get("usvfs")->info("candidate for oldest thread: {0}",
-                                         threadInfo.th32ThreadID);
-              injectThread     = thread;
-              injectThreadTime = creationTime;
-            }
-          }
-          threadHandles.push_back(thread);
-        }
-      }
-      moreThreads = Thread32Next(snapshot, &threadInfo);
-    }
-    if (injectThread != INVALID_HANDLE_VALUE) {
-      spdlog::get("usvfs")->debug("going to inject dll");
-      InjectDLLEIP(processHandle, injectThread, dllName, initFunction, userData,
-                   userDataSize, skipInit);
-    } else {
-      spdlog::get("usvfs")->critical("found no thread to use for injecting");
-    }
-
-    for (HANDLE hdl : threadHandles) {
-      spdlog::get("usvfs")->info("resuming thread {0}", ::GetThreadId(hdl));
-      ResumeThread(hdl);
-      CloseHandle(hdl);
-    }
-    CloseHandle(snapshot);
-  } else {
-    InjectDLLEIP(processHandle, threadHandle, dllName, initFunction, userData,
-                 userDataSize, skipInit);
+  if (threadHandle == nullptr || threadHandle == INVALID_HANDLE_VALUE) {
+    USVFS_THROW_EXCEPTION(usage_error()
+                          << ex_msg("injection needs the initial thread of a process "
+                                    "created suspended"));
   }
+  InjectDLLEIP(processHandle, threadHandle, dllName, initFunction, userData,
+               userDataSize, skipInit);
 }

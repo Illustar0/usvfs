@@ -42,8 +42,8 @@ void injectProcess(const std::wstring& applicationPath,
  * @param applicationPath path to usvfs
  * @param parameters
  * @param process process handle to inject to
- * @param thread main thread inside that process. This can be set to
- * INVALID_HANDLE_VALUE in which case a new thread is created in the process
+ * @param thread initial thread of that process, which was created suspended and has
+ * not run yet
  */
 void injectProcess(const std::wstring& applicationPath,
                    const usvfsParameters& parameters, HANDLE process, HANDLE thread);
