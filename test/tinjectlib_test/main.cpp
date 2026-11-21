@@ -1,4 +1,5 @@
 #include <string>
+#include <vector>
 
 #include <boost/filesystem.hpp>
 #include <boost/type_traits.hpp>
@@ -179,6 +180,101 @@ TEST(InjectingTest, InjectionWithTooLongInitFunctionIsRefused)
   EXPECT_THROW(InjectLib::InjectDLL(process, thread, INJECT_LIB, initFunction.c_str()),
                usage_error);
 }
+
+#if BOOST_ARCH_X86_64
+
+static const wchar_t INJECT_CET_BIN[] = L"testinject_bin_cet_x64.exe";
+
+/// Reports whether this machine runs 64-bit processes with user shadow stacks, which
+/// takes a CPU with CET and a recent enough Windows.
+static bool isUserShadowStackAvailable()
+{
+  // looked up at runtime, since older Windows does not export it
+  using IsUserCetAvailableFn    = BOOL(WINAPI*)(DWORD);
+  const auto isUserCetAvailable = reinterpret_cast<IsUserCetAvailableFn>(GetProcAddress(
+      GetModuleHandleW(L"kernel32.dll"), "IsUserCetAvailableInEnvironment"));
+  return isUserCetAvailable != nullptr &&
+         isUserCetAvailable(USER_CET_ENVIRONMENT_WIN32_PROCESS);
+}
+
+/// Starts the CETCOMPAT test binary suspended, with user shadow stacks in strict mode
+/// if `isStrict`, or else in the compatibility mode that CETCOMPAT gives it.
+static PROCESS_INFORMATION spawnWithShadowStacks(bool isStrict)
+{
+  STARTUPINFOEXW startupInfo{};
+  startupInfo.StartupInfo.cb = sizeof(startupInfo);
+  DWORD creationFlags        = CREATE_SUSPENDED;
+
+  std::vector<BYTE> attributes;
+  DWORD64 policy[2] = {
+      0, PROCESS_CREATION_MITIGATION_POLICY2_CET_USER_SHADOW_STACKS_STRICT_MODE};
+  if (isStrict) {
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    attributes.resize(size);
+    startupInfo.lpAttributeList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    if (!InitializeProcThreadAttributeList(startupInfo.lpAttributeList, 1, 0, &size) ||
+        !UpdateProcThreadAttribute(startupInfo.lpAttributeList, 0,
+                                   PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, policy,
+                                   sizeof(policy), nullptr, nullptr)) {
+      throw windows_error("failed to set the shadow stack policy");
+    }
+    creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+  }
+
+  PROCESS_INFORMATION info{};
+  const BOOL isCreated =
+      CreateProcessW(INJECT_CET_BIN, nullptr, nullptr, nullptr, FALSE, creationFlags,
+                     nullptr, nullptr, &startupInfo.StartupInfo, &info);
+  if (isStrict) {
+    DeleteProcThreadAttributeList(startupInfo.lpAttributeList);
+  }
+  if (!isCreated) {
+    throw windows_error("failed to start process");
+  }
+  return info;
+}
+
+/// Injects into the CETCOMPAT test binary with InitNoQuit, which returns so that the
+/// process goes on to its entry point, and expects the process to exit normally.
+static void expectInjectionUnderShadowStacks(bool isStrict)
+{
+  const ProcessGuard process{spawnWithShadowStacks(isStrict)};
+
+  PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
+  ASSERT_TRUE(GetProcessMitigationPolicy(
+      process.info.hProcess, ProcessUserShadowStackPolicy, &policy, sizeof(policy)));
+  ASSERT_TRUE(policy.EnableUserShadowStack);
+  ASSERT_EQ(isStrict, policy.EnableUserShadowStackStrictMode != 0);
+
+  ASSERT_NO_THROW(InjectLib::InjectDLL(process.info.hProcess, process.info.hThread,
+                                       INJECT_LIB, "InitNoQuit"));
+  ResumeThread(process.info.hThread);
+
+  ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(process.info.hProcess, 30000));
+  DWORD exitCode = STILL_ACTIVE;
+  GetExitCodeProcess(process.info.hProcess, &exitCode);
+  EXPECT_EQ(0, exitCode);
+}
+
+TEST(InjectingTest, InjectionUnderShadowStacks)
+{
+  if (!isUserShadowStackAvailable()) {
+    GTEST_SKIP() << "this machine runs no process with user shadow stacks";
+  }
+  expectInjectionUnderShadowStacks(false);
+}
+
+TEST(InjectingTest, InjectionUnderStrictShadowStacks)
+{
+  if (!isUserShadowStackAvailable()) {
+    GTEST_SKIP() << "this machine runs no process with user shadow stacks";
+  }
+  expectInjectionUnderShadowStacks(true);
+}
+
+#endif  // BOOST_ARCH_X86_64
 
 int main(int argc, char** argv)
 {
