@@ -1,3 +1,5 @@
+#include <string>
+
 #include <boost/filesystem.hpp>
 #include <boost/type_traits.hpp>
 #include <exceptionex.h>
@@ -151,6 +153,31 @@ TEST(InjectingTest, InjectionWithoutThreadIsRefused)
   EXPECT_THROW(
       InjectLib::InjectDLL(GetCurrentProcess(), INVALID_HANDLE_VALUE, INJECT_LIB),
       usage_error);
+}
+
+/// Ends the process if it is still running, as a failed test may leave it suspended.
+struct ProcessGuard
+{
+  PROCESS_INFORMATION info;
+
+  ~ProcessGuard()
+  {
+    TerminateProcess(info.hProcess, 1);
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+  }
+};
+
+TEST(InjectingTest, InjectionWithTooLongInitFunctionIsRefused)
+{
+  HANDLE process, thread;
+  spawn(process, thread);
+  const ProcessGuard guard{{process, thread, 0, 0}};
+
+  // one character more than the 20 that InjectDLL takes
+  const std::string initFunction(21, 'x');
+  EXPECT_THROW(InjectLib::InjectDLL(process, thread, INJECT_LIB, initFunction.c_str()),
+               usage_error);
 }
 
 int main(int argc, char** argv)

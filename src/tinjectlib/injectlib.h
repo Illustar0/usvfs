@@ -31,14 +31,15 @@ namespace InjectLib
  * @param threadHandle handle of the initial thread of the process, which was created
  * suspended and has not run yet. Throws usage_error if this is null or
  * INVALID_HANDLE_VALUE
- * @param dllname name/path of the dll to inject. The path can't be longer than MAX_PATH
- * characters
+ * @param dllname name/path of the dll to inject. The path must be shorter than MAX_PATH
+ * characters, or else usage_error is thrown
  * @param initFunction name of the initialization function. Can't be longer than 20
- * characters. If this is null, no function is called. Important: the init function has
- * to exist, be exported, take the two userdata parameters and must be __cdecl calling
- * convention on 32bit windows! Failing any of these the target process will crash or
- * the dll isn't loaded Why __cdecl? Because otherwise we would need .def files to
- * export the init function with a GetProcAddress-able function name.
+ * characters, or else usage_error is thrown. If this is null, no function is called.
+ * Important: the init function has to exist, be exported, take the two userdata
+ * parameters and must be __cdecl calling convention on 32bit windows! Failing any of
+ * these the target process will crash or the dll isn't loaded Why __cdecl? Because
+ * otherwise we would need .def files to export the init function with a
+ * GetProcAddress-able function name.
  * @param userData data passed to the init function
  * @param userDataSize size of the data to be passed
  * @param skipInit skip the call to the init function if the named function wasn't found

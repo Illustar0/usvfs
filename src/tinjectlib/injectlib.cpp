@@ -260,15 +260,21 @@ REGWORD WriteInjectionStub(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFun
 
   data.returnAddress = returnAddress;
 
-  if (initFunction != nullptr) {
-    strncpy_s(data.initFunction, MAX_FUNCTIONAME, initFunction, MAX_FUNCTIONAME);
-    data.initFunction[MAX_FUNCTIONAME] = '\0';
-  } else {
-    data.initFunction[0] = '\0';
+  const size_t dllNameLength = wcslen(dllName);
+  if (dllNameLength >= MAX_PATH) {
+    USVFS_THROW_EXCEPTION(usage_error() << ex_msg("dll path too long: " +
+                                                  string_cast<std::string>(dllName)));
   }
-
-  wcsncpy_s(data.dllName, MAX_PATH, dllName, MAX_PATH - 1);
-  data.dllName[MAX_PATH - 1] = L'\0';
+  if (initFunction != nullptr) {
+    const size_t initFunctionLength = strlen(initFunction);
+    if (initFunctionLength > MAX_FUNCTIONAME) {
+      USVFS_THROW_EXCEPTION(usage_error()
+                            << ex_msg(std::string("init function name too long: ") +
+                                      initFunction));
+    }
+    memcpy(data.initFunction, initFunction, initFunctionLength);
+  }
+  memcpy(data.dllName, dllName, dllNameLength * sizeof(WCHAR));
 
   size_t totalSize = sizeof(TDataRemote) + userDataSize;
 
