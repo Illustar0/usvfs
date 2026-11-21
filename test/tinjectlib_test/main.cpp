@@ -1,5 +1,6 @@
 #include <boost/filesystem.hpp>
 #include <boost/type_traits.hpp>
+#include <exceptionex.h>
 #include <gtest/gtest.h>
 #include <injectlib.h>
 #include <spdlog/sinks/stdout_sinks.h>
@@ -143,6 +144,13 @@ TEST(InjectingTest, InjectionSkipInit)
 
   CloseHandle(process);
   CloseHandle(thread);
+}
+
+TEST(InjectingTest, InjectionWithoutThreadIsRefused)
+{
+  EXPECT_THROW(
+      InjectLib::InjectDLL(GetCurrentProcess(), INVALID_HANDLE_VALUE, INJECT_LIB),
+      usage_error);
 }
 
 int main(int argc, char** argv)

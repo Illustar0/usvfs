@@ -28,7 +28,9 @@ namespace InjectLib
 /**
  * @brief inject a dll into the target process
  * @param processHandle handle of the process to inject to
- * @param threadHandle handle of the main thread in the process
+ * @param threadHandle handle of the initial thread of the process, which was created
+ * suspended and has not run yet. Throws usage_error if this is null or
+ * INVALID_HANDLE_VALUE
  * @param dllname name/path of the dll to inject. The path can't be longer than MAX_PATH
  * characters
  * @param initFunction name of the initialization function. Can't be longer than 20
