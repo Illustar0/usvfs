@@ -1,4 +1,5 @@
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/filesystem.hpp>
@@ -196,6 +197,45 @@ TEST(InjectingTest, InjectionThroughThreadOfAnotherProcessIsRefused)
   const ProcessGuard otherGuard{{otherProcess, otherThread, 0, 0}};
 
   EXPECT_THROW(InjectLib::InjectDLL(process, otherThread, INJECT_LIB), usage_error);
+}
+
+/// Lists the base address and size of every region of private memory in the process.
+static std::vector<std::pair<PVOID, SIZE_T>> privateRegionsOf(HANDLE process)
+{
+  std::vector<std::pair<PVOID, SIZE_T>> regions;
+  MEMORY_BASIC_INFORMATION region{};
+  for (auto address = static_cast<const BYTE*>(nullptr);
+       VirtualQueryEx(process, address, &region, sizeof(region)) == sizeof(region);
+       address = static_cast<const BYTE*>(region.BaseAddress) + region.RegionSize) {
+    if (region.Type == MEM_PRIVATE) {
+      regions.emplace_back(region.BaseAddress, region.RegionSize);
+    }
+  }
+  return regions;
+}
+
+TEST(InjectingTest, FailedInjectionFreesItsMemory)
+{
+  HANDLE process, thread;
+  spawn(process, thread);
+  const ProcessGuard guard{{process, thread, 0, 0}};
+  // QueueUserAPC needs THREAD_SET_CONTEXT, so the injection fails once it has copied
+  // the routine and its data to the process
+  const HANDLE queryOnlyThread =
+      OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetThreadId(thread));
+  ASSERT_NE(nullptr, queryOnlyThread);
+  ON_BLOCK_EXIT([queryOnlyThread]() {
+    CloseHandle(queryOnlyThread);
+  });
+
+  const auto regionsBefore = privateRegionsOf(process);
+  try {
+    InjectLib::InjectDLL(process, queryOnlyThread, INJECT_LIB, "InitNoQuit");
+    ADD_FAILURE() << "the injection did not fail";
+  } catch (const windows_error& error) {
+    EXPECT_EQ(ERROR_ACCESS_DENIED, error.getErrorCode());
+  }
+  EXPECT_EQ(regionsBefore, privateRegionsOf(process));
 }
 
 #if BOOST_ARCH_X86_64

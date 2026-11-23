@@ -20,6 +20,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 */
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -145,26 +146,43 @@ void emitInjectionRoutine(X86Assembler& assembler, LPCSTR initFunction,
   assembler.int3();
 }
 
-/// Copies `bytes` to newly allocated memory in `process` with the given protection, and
-/// returns the address of the copy. The memory stays allocated: the process has to run
-/// before it is done with it.
-LPVOID copyToProcess(HANDLE process, std::span<const BYTE> bytes, DWORD protection)
+/// Frees memory that VirtualAllocEx allocated in `process`.
+struct RemoteMemoryDeleter
 {
-  LPVOID remote = ::VirtualAllocEx(process, nullptr, bytes.size(),
-                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  HANDLE process;
+
+  void operator()(LPVOID address) const
+  {
+    ::VirtualFreeEx(process, address, 0, MEM_RELEASE);
+  }
+};
+
+/// Memory in another process, which is freed when this goes out of scope unless it is
+/// released. A windows_error thrown meanwhile keeps its error code, as it reads the
+/// code before unwinding frees the memory.
+using RemoteMemory = std::unique_ptr<void, RemoteMemoryDeleter>;
+
+/// Copies `bytes` to newly allocated memory in `process` with the given protection.
+RemoteMemory copyToProcess(HANDLE process, std::span<const BYTE> bytes,
+                           DWORD protection)
+{
+  RemoteMemory remote(::VirtualAllocEx(process, nullptr, bytes.size(),
+                                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
+                      RemoteMemoryDeleter{process});
   if (remote == nullptr) {
     throw windows_error("failed to allocate memory in the target process");
   }
 
   SIZE_T written = 0;
-  if (!::WriteProcessMemory(process, remote, bytes.data(), bytes.size(), &written) ||
+  if (!::WriteProcessMemory(process, remote.get(), bytes.data(), bytes.size(),
+                            &written) ||
       written != bytes.size()) {
     throw windows_error("failed to write to the target process");
   }
 
   DWORD previousProtection = 0;
   if (protection != PAGE_READWRITE &&
-      !::VirtualProtectEx(process, remote, bytes.size(), protection,
+      !::VirtualProtectEx(process, remote.get(), bytes.size(), protection,
                           &previousProtection)) {
     throw windows_error("failed to protect memory in the target process");
   }
@@ -237,7 +255,7 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
                           << ex_msg("the thread is not in the process to inject"));
   }
 
-  const LPVOID remoteData = copyToProcess(
+  RemoteMemory remoteData = copyToProcess(
       processHandle, makeRemoteData(dllName, initFunction, userData, userDataSize),
       PAGE_READWRITE);
 
@@ -245,15 +263,18 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
   X86Assembler assembler(&runtime);
   emitInjectionRoutine(assembler, initFunction, userDataSize, skipInit);
   const std::span<const BYTE> routine(assembler.getBuffer(), assembler.getCodeSize());
-  const LPVOID remoteRoutine = copyToProcess(processHandle, routine, PAGE_EXECUTE_READ);
-  if (!::FlushInstructionCache(processHandle, remoteRoutine, routine.size())) {
+  RemoteMemory remoteRoutine = copyToProcess(processHandle, routine, PAGE_EXECUTE_READ);
+  if (!::FlushInstructionCache(processHandle, remoteRoutine.get(), routine.size())) {
     throw windows_error("failed to flush the instruction cache of the target process");
   }
 
   // The thread has not run yet, so it runs the routine as soon as the loader has
   // initialized the process, before the entry point of the process.
-  if (::QueueUserAPC(reinterpret_cast<PAPCFUNC>(remoteRoutine), threadHandle,
-                     reinterpret_cast<ULONG_PTR>(remoteData)) == 0) {
+  if (::QueueUserAPC(reinterpret_cast<PAPCFUNC>(remoteRoutine.get()), threadHandle,
+                     reinterpret_cast<ULONG_PTR>(remoteData.get())) == 0) {
     throw windows_error("failed to queue the injection to the thread");
   }
+  // the process has to run before it is done with them, so they stay allocated
+  remoteRoutine.release();
+  remoteData.release();
 }
