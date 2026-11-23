@@ -1,0 +1,65 @@
+#include "pch.h"
+
+#include <format>
+#include <string>
+
+#include <exceptionex.h>
+#include <gtest/gtest.h>
+#include <inject.h>
+#include <test_helpers.h>
+
+#include "tvfs_test.h"
+
+namespace
+{
+
+#ifdef _WIN64
+constexpr const char* OTHER_PLATFORM = "x86";
+#else
+constexpr const char* OTHER_PLATFORM = "x64";
+#endif
+
+std::wstring readEnvironmentVariable(const wchar_t* name)
+{
+  std::wstring value(::GetEnvironmentVariableW(name, nullptr, 0), L'\0');
+  value.resize(
+      ::GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size())));
+  return value;
+}
+
+}  // namespace
+
+// A process of the other bitness is injected through the proxy, so a proxy that fails
+// has to fail the injection rather than leave the process to start without the VFS.
+TEST_F(USVFSTest, InjectionFailsWhenTheProxyFails)
+{
+  // usvfs passes the directory of its dll, where the proxy is looked up
+  const auto libPath =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
+          .parent_path();
+  // the proxy loads the usvfs dll of its bitness, which is in lib, not beside it
+  const std::wstring path = readEnvironmentVariable(L"Path");
+  ASSERT_TRUE(
+      ::SetEnvironmentVariableW(L"Path", (libPath.wstring() + L";" + path).c_str()));
+  ON_BLOCK_EXIT([&]() {
+    ::SetEnvironmentVariableW(L"Path", path.c_str());
+  });
+
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  ASSERT_TRUE(::CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &startup, &child));
+  ON_BLOCK_EXIT([&]() {
+    ::TerminateProcess(child.hProcess, 1);
+    ::CloseHandle(child.hThread);
+    ::CloseHandle(child.hProcess);
+  });
+
+  // no VFS has this instance, so the proxy fails to connect to it
+  const auto parameters = defaultUsvfsParams(
+      std::format("usvfs_missing_{}", ::GetCurrentProcessId()).c_str());
+  EXPECT_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child),
+               unknown_error);
+}
