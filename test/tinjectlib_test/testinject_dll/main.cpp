@@ -2,7 +2,8 @@
 
 void __cdecl InitNoQuit(LPVOID, size_t)
 {
-  // nop
+  // the test binary reports it in its exit code once it reaches its entry point
+  SetEnvironmentVariableW(L"TESTINJECT_INIT_RAN", L"1");
 }
 
 void __cdecl InitNoParam(LPVOID, size_t)
