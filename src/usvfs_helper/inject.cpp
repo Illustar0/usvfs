@@ -18,6 +18,7 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 */
+#include <format>
 #include <string>
 #include <utility>
 
@@ -184,8 +185,18 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
                               << ex_win_errcode(result.errorCode));
       } break;
       default: {
+        DWORD exitCode = 0;
+        if (!GetExitCodeProcess(result.processInfo.hProcess, &exitCode)) {
+          USVFS_THROW_EXCEPTION(unknown_error()
+                                << ex_msg("failed to read the exit code of the proxy")
+                                << ex_win_errcode(GetLastError()));
+        }
+        // the proxy logs why it failed
+        if (exitCode != 0) {
+          USVFS_THROW_EXCEPTION(unknown_error() << ex_msg(std::format(
+                                    "proxy failed with exit code {:#x}", exitCode)));
+        }
         spdlog::get("usvfs")->debug("proxy run successful");
-        // nop
       } break;
       }
     }

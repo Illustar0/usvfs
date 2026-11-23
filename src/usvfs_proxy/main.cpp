@@ -217,5 +217,6 @@ int main(int argc, char** argv)
     } catch (const std::exception&) {
       logger->critical(e.what());
     }
+    return 1;
   }
 }
