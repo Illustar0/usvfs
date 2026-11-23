@@ -26,6 +26,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/lexical_cast.hpp>
+#include <exceptionex.h>
 #include <inject.h>
 #include <shared_memory.h>
 #include <sharedparameters.h>
@@ -38,6 +39,7 @@ namespace bi  = boost::interprocess;
 namespace bfs = boost::filesystem;
 using usvfs::SharedParameters;
 using usvfs::shared::SharedMemoryT;
+using usvfs::shared::windows_error;
 
 template <typename T>
 T getParameter(std::vector<std::string>& arguments, const std::string& key,
@@ -157,9 +159,15 @@ int main(int argc, char** argv)
 
     if (executable.empty()) {
       HANDLE processHandle = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-      HANDLE threadHandle  = INVALID_HANDLE_VALUE;
+      if (processHandle == nullptr) {
+        throw windows_error("failed to open the process to inject");
+      }
+      HANDLE threadHandle = INVALID_HANDLE_VALUE;
       if (tid != 0) {
         threadHandle = OpenThread(THREAD_ALL_ACCESS, FALSE, tid);
+        if (threadHandle == nullptr) {
+          throw windows_error("failed to open the thread to inject through");
+        }
       }
 
       BOOL blacklisted = FALSE;
