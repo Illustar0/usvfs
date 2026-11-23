@@ -25,6 +25,11 @@ static const wchar_t INJECT_LIB[] = L"testinject_dll_x64.dll";
 static const wchar_t INJECT_LIB[] = L"testinject_dll_x86.dll";
 #endif
 
+// the exit codes with which the test binary reports what the injection did before its
+// entry point
+static const DWORD DLL_LOADED_EXIT_CODE = 10003;
+static const DWORD INIT_RAN_EXIT_CODE   = 10004;
+
 static std::shared_ptr<spdlog::logger> logger()
 {
   std::shared_ptr<spdlog::logger> result = spdlog::get("test");
@@ -66,7 +71,7 @@ TEST(InjectingTest, InjectionNoInit)
   DWORD res      = WaitForSingleObject(process, INFINITE);
   DWORD exitCode = NO_ERROR;
   res            = GetExitCodeProcess(process, &exitCode);
-  EXPECT_EQ(NOERROR, exitCode);
+  EXPECT_EQ(DLL_LOADED_EXIT_CODE, exitCode);
 
   CloseHandle(process);
   CloseHandle(thread);
@@ -124,7 +129,7 @@ TEST(InjectingTest, InjectionNoQuitInit)
   DWORD res      = WaitForSingleObject(process, INFINITE);
   DWORD exitCode = NO_ERROR;
   res            = GetExitCodeProcess(process, &exitCode);
-  EXPECT_EQ(0, exitCode);  // expect regular exit from process
+  EXPECT_EQ(INIT_RAN_EXIT_CODE, exitCode);
 
   CloseHandle(process);
   CloseHandle(thread);
@@ -143,7 +148,7 @@ TEST(InjectingTest, InjectionSkipInit)
   DWORD res      = WaitForSingleObject(process, INFINITE);
   DWORD exitCode = NO_ERROR;
   res            = GetExitCodeProcess(process, &exitCode);
-  EXPECT_EQ(NOERROR, exitCode);
+  EXPECT_EQ(DLL_LOADED_EXIT_CODE, exitCode);
 
   CloseHandle(process);
   CloseHandle(thread);
@@ -237,7 +242,8 @@ static PROCESS_INFORMATION spawnWithShadowStacks(bool isStrict)
 }
 
 /// Injects into the CETCOMPAT test binary with InitNoQuit, which returns so that the
-/// process goes on to its entry point, and expects the process to exit normally.
+/// process goes on to its entry point, and expects the entry point to report that
+/// InitNoQuit ran.
 static void expectInjectionUnderShadowStacks(bool isStrict)
 {
   const ProcessGuard process{spawnWithShadowStacks(isStrict)};
@@ -255,7 +261,7 @@ static void expectInjectionUnderShadowStacks(bool isStrict)
   ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(process.info.hProcess, 30000));
   DWORD exitCode = STILL_ACTIVE;
   GetExitCodeProcess(process.info.hProcess, &exitCode);
-  EXPECT_EQ(0, exitCode);
+  EXPECT_EQ(INIT_RAN_EXIT_CODE, exitCode);
 }
 
 TEST(InjectingTest, InjectionUnderShadowStacks)
