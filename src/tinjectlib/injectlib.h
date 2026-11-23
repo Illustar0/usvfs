@@ -32,7 +32,7 @@ namespace InjectLib
  * suspended and has not run yet. The dll is loaded, and its init function called, by an
  * APC that this thread runs once it is resumed, as soon as the loader has initialized
  * the process and before the entry point of the process. Throws usage_error if this is
- * null or INVALID_HANDLE_VALUE
+ * null or INVALID_HANDLE_VALUE, or a thread of another process
  * @param dllname name/path of the dll to inject. The path must be shorter than MAX_PATH
  * characters, or else usage_error is thrown
  * @param initFunction name of the initialization function. Can't be longer than 20

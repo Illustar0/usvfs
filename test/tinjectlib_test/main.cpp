@@ -186,6 +186,18 @@ TEST(InjectingTest, InjectionWithTooLongInitFunctionIsRefused)
                usage_error);
 }
 
+TEST(InjectingTest, InjectionThroughThreadOfAnotherProcessIsRefused)
+{
+  HANDLE process, thread;
+  spawn(process, thread);
+  const ProcessGuard guard{{process, thread, 0, 0}};
+  HANDLE otherProcess, otherThread;
+  spawn(otherProcess, otherThread);
+  const ProcessGuard otherGuard{{otherProcess, otherThread, 0, 0}};
+
+  EXPECT_THROW(InjectLib::InjectDLL(process, otherThread, INJECT_LIB), usage_error);
+}
+
 #if BOOST_ARCH_X86_64
 
 static const wchar_t INJECT_CET_BIN[] = L"testinject_bin_cet_x64.exe";
