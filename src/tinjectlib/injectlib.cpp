@@ -226,6 +226,16 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
                           << ex_msg("injection needs the initial thread of a process "
                                     "created suspended"));
   }
+  const DWORD processId       = ::GetProcessId(processHandle);
+  const DWORD threadProcessId = ::GetProcessIdOfThread(threadHandle);
+  if (processId == 0 || threadProcessId == 0) {
+    throw windows_error("failed to identify the process to inject");
+  }
+  // the routine and its data are copied to the process, so the thread has to run there
+  if (threadProcessId != processId) {
+    USVFS_THROW_EXCEPTION(usage_error()
+                          << ex_msg("the thread is not in the process to inject"));
+  }
 
   const LPVOID remoteData = copyToProcess(
       processHandle, makeRemoteData(dllName, initFunction, userData, userDataSize),
