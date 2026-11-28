@@ -43,7 +43,8 @@ void injectProcess(const std::wstring& applicationPath,
  * @param parameters
  * @param process process handle to inject to
  * @param thread initial thread of that process, which was created suspended and has
- * not run yet
+ * not run yet. Throws usage_error if null, INVALID_HANDLE_VALUE, or a thread of
+ * another process
  */
 void injectProcess(const std::wstring& applicationPath,
                    const usvfsParameters& parameters, HANDLE process, HANDLE thread);

@@ -108,3 +108,33 @@ TEST_F(USVFSTest, ProxySkipsBlacklistedProcess)
   ASSERT_TRUE(::GetExitCodeProcess(child.hProcess, &exitCode));
   EXPECT_EQ(0u, exitCode);
 }
+
+TEST_F(USVFSTest, CrossBitnessInjectionWithoutValidThreadIsRefused)
+{
+  const auto libPath =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
+          .parent_path();
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
+
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  ASSERT_TRUE(::CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &startup, &child));
+  ON_BLOCK_EXIT([&]() {
+    ::TerminateProcess(child.hProcess, 1);
+    ::CloseHandle(child.hThread);
+    ::CloseHandle(child.hProcess);
+  });
+
+  const auto parameters = defaultUsvfsParams();
+  EXPECT_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child.hProcess,
+                                    INVALID_HANDLE_VALUE),
+               usage_error);
+  EXPECT_THROW(
+      usvfs::injectProcess(libPath.wstring(), *parameters, child.hProcess, nullptr),
+      usage_error);
+  EXPECT_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child.hProcess,
+                                    ::GetCurrentThread()),
+               usage_error);
+}
