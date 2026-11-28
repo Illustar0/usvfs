@@ -6,9 +6,9 @@ void __cdecl InitNoQuit(LPVOID, size_t)
   SetEnvironmentVariableW(L"TESTINJECT_INIT_RAN", L"1");
 }
 
-void __cdecl InitNoParam(LPVOID, size_t)
+void __cdecl InitNoParam(LPVOID userData, size_t userDataSize)
 {
-  ExitProcess(10001);
+  ExitProcess((userData == nullptr && userDataSize == 0) ? 10001 : 20001);
 }
 
 void __cdecl InitComplexParam(LPVOID userData, size_t)
