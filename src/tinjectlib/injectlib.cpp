@@ -54,8 +54,8 @@ namespace
 constexpr size_t MAX_INIT_FUNCTION_LENGTH = 20;
 
 /// What the injection routine reads in the target process. The user data for the init
-/// function follows it.
-struct RemoteData
+/// function follows it, aligned for any standard-layout payload.
+struct alignas(std::max_align_t) RemoteData
 {
   decltype(&::LoadLibraryW) loadLibrary;
   decltype(&::GetProcAddress) getProcAddress;
@@ -73,7 +73,7 @@ int32_t displacementOf(size_t offset)
 /// returns there, so it leaves the shadow stack of the thread balanced. It reaches
 /// memory only through `data`, so it runs at whatever address it is copied to.
 void emitInjectionRoutine(X86Assembler& assembler, LPCSTR initFunction,
-                          size_t userDataSize, bool skipInit)
+                          bool hasUserData, size_t userDataSize, bool skipInit)
 {
   Label done        = assembler.newLabel();
   Label missingInit = assembler.newLabel();
@@ -99,8 +99,13 @@ void emitInjectionRoutine(X86Assembler& assembler, LPCSTR initFunction,
     assembler.test(rax, rax);
     assembler.jz(skipInit ? done : missingInit);
 
-    assembler.lea(rcx, ptr(rbx, displacementOf(sizeof(RemoteData))));
-    assembler.mov(rdx, imm(static_cast<int64_t>(userDataSize)));
+    if (hasUserData) {
+      assembler.lea(rcx, ptr(rbx, displacementOf(sizeof(RemoteData))));
+      assembler.mov(rdx, imm(static_cast<int64_t>(userDataSize)));
+    } else {
+      assembler.xor_(ecx, ecx);
+      assembler.xor_(edx, edx);
+    }
     assembler.call(rax);
   }
 
@@ -130,9 +135,14 @@ void emitInjectionRoutine(X86Assembler& assembler, LPCSTR initFunction,
     assembler.jz(skipInit ? done : missingInit);
 
     // the init function is __cdecl, so its arguments are removed here
-    assembler.push(imm(static_cast<int64_t>(userDataSize)));
-    assembler.lea(ecx, ptr(ebx, displacementOf(sizeof(RemoteData))));
-    assembler.push(ecx);
+    if (hasUserData) {
+      assembler.push(imm(static_cast<int64_t>(userDataSize)));
+      assembler.lea(ecx, ptr(ebx, displacementOf(sizeof(RemoteData))));
+      assembler.push(ecx);
+    } else {
+      assembler.push(imm(0));
+      assembler.push(imm(0));
+    }
     assembler.call(eax);
     assembler.add(esp, 8);
   }
@@ -198,6 +208,10 @@ std::vector<BYTE> makeRemoteData(LPCWSTR dllName, LPCSTR initFunction, LPCVOID u
 {
   if (dllName == nullptr) {
     USVFS_THROW_EXCEPTION(usage_error() << ex_msg("dll path is null"));
+  }
+  if (userData == nullptr && userDataSize != 0) {
+    USVFS_THROW_EXCEPTION(usage_error()
+                          << ex_msg("userData is null while userDataSize is non-zero"));
   }
 
   RemoteData data{};
@@ -273,7 +287,8 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
 
   JitRuntime runtime;
   X86Assembler assembler(&runtime);
-  emitInjectionRoutine(assembler, initFunction, userDataSize, skipInit);
+  emitInjectionRoutine(assembler, initFunction, userData != nullptr, userDataSize,
+                       skipInit);
   const std::span<const BYTE> routine(assembler.getBuffer(), assembler.getCodeSize());
   RemoteMemory remoteRoutine = copyToProcess(processHandle, routine, PAGE_EXECUTE_READ);
   if (!::FlushInstructionCache(processHandle, remoteRoutine.get(), routine.size())) {

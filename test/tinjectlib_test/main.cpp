@@ -266,6 +266,9 @@ TEST(InjectingTest, InjectionWithNullOrTooLongDllPathIsRefused)
   const std::wstring tooLongDllPath(MAX_PATH, L'x');
   EXPECT_THROW(InjectLib::InjectDLL(process, thread, tooLongDllPath.c_str()),
                usage_error);
+  EXPECT_THROW(
+      InjectLib::InjectDLL(process, thread, INJECT_LIB, "InitNoParam", nullptr, 4),
+      usage_error);
 }
 
 TEST(InjectingTest, InjectionThroughThreadOfAnotherProcessIsRefused)
