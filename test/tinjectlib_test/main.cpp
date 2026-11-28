@@ -239,6 +239,35 @@ TEST(InjectingTest, InjectionWithTooLongInitFunctionIsRefused)
                usage_error);
 }
 
+TEST(InjectingTest, InjectionWithMaxLengthInitFunctionSucceeds)
+{
+  HANDLE process, thread;
+  spawn(process, thread);
+  ASSERT_NO_THROW(
+      InjectLib::InjectDLL(process, thread, INJECT_LIB, "InitNameOf20CharsMax"));
+  ResumeThread(thread);
+
+  ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(process, 15000));
+  DWORD exitCode = STILL_ACTIVE;
+  GetExitCodeProcess(process, &exitCode);
+  EXPECT_EQ(10020u, exitCode);
+
+  CloseHandle(process);
+  CloseHandle(thread);
+}
+
+TEST(InjectingTest, InjectionWithNullOrTooLongDllPathIsRefused)
+{
+  HANDLE process, thread;
+  spawn(process, thread);
+  const ProcessGuard guard{{process, thread, 0, 0}};
+
+  EXPECT_THROW(InjectLib::InjectDLL(process, thread, nullptr), usage_error);
+  const std::wstring tooLongDllPath(MAX_PATH, L'x');
+  EXPECT_THROW(InjectLib::InjectDLL(process, thread, tooLongDllPath.c_str()),
+               usage_error);
+}
+
 TEST(InjectingTest, InjectionThroughThreadOfAnotherProcessIsRefused)
 {
   HANDLE process, thread;

@@ -196,6 +196,10 @@ RemoteMemory copyToProcess(HANDLE process, std::span<const BYTE> bytes,
 std::vector<BYTE> makeRemoteData(LPCWSTR dllName, LPCSTR initFunction, LPCVOID userData,
                                  size_t userDataSize)
 {
+  if (dllName == nullptr) {
+    USVFS_THROW_EXCEPTION(usage_error() << ex_msg("dll path is null"));
+  }
+
   RemoteData data{};
 
   const size_t dllNameLength = std::wcslen(dllName);
@@ -239,14 +243,16 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
                           LPCSTR initFunction, LPCVOID userData, size_t userDataSize,
                           bool skipInit)
 {
-  if (!boost::filesystem::exists(boost::filesystem::path(dllName))) {
-    USVFS_THROW_EXCEPTION(file_not_found_error()
-                          << ex_msg(string_cast<std::string>(dllName)));
-  }
   if (threadHandle == nullptr || threadHandle == INVALID_HANDLE_VALUE) {
     USVFS_THROW_EXCEPTION(usage_error()
                           << ex_msg("injection needs the initial thread of a process "
                                     "created suspended"));
+  }
+  const std::vector<BYTE> localData =
+      makeRemoteData(dllName, initFunction, userData, userDataSize);
+  if (!boost::filesystem::exists(boost::filesystem::path(dllName))) {
+    USVFS_THROW_EXCEPTION(file_not_found_error()
+                          << ex_msg(string_cast<std::string>(dllName)));
   }
   const DWORD processId       = ::GetProcessId(processHandle);
   const DWORD threadProcessId = ::GetProcessIdOfThread(threadHandle);
@@ -263,9 +269,7 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
         usage_error() << ex_msg("the process to inject has a different architecture"));
   }
 
-  RemoteMemory remoteData = copyToProcess(
-      processHandle, makeRemoteData(dllName, initFunction, userData, userDataSize),
-      PAGE_READWRITE);
+  RemoteMemory remoteData = copyToProcess(processHandle, localData, PAGE_READWRITE);
 
   JitRuntime runtime;
   X86Assembler assembler(&runtime);

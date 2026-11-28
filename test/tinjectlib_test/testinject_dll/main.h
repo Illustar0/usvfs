@@ -9,3 +9,5 @@ extern "C" __declspec(dllexport) void __cdecl InitNoParam(LPVOID userData,
                                                           size_t userDataSize);
 extern "C" __declspec(dllexport) void __cdecl InitComplexParam(LPVOID userData,
                                                                size_t userDataSize);
+extern "C" __declspec(dllexport) void __cdecl InitNameOf20CharsMax(LPVOID userData,
+                                                                   size_t userDataSize);
