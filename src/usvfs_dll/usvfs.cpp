@@ -419,46 +419,56 @@ LONG WINAPI VEHandler(PEXCEPTION_POINTERS exceptionPtrs)
 
 void __cdecl InitHooks(LPVOID parameters, size_t)
 {
-  InitLoggingInternal(false, true);
-
-  const usvfsParameters* params = reinterpret_cast<usvfsParameters*>(parameters);
-
-  // there is already a wait in the constructor of HookManager, but this one is useful
-  // to debug code here (from experience... ), should not wait twice since the second
-  // will return true immediately
-  if (params->debugMode) {
-    while (!::IsDebuggerPresent()) {
-      // wait for debugger to attach
-      ::Sleep(100);
-    }
-  }
-
-  usvfs_dump_type = params->crashDumpsType;
-  usvfs_dump_path =
-      ush::string_cast<std::wstring>(params->crashDumpsPath, ush::CodePage::UTF8);
-
-  if (params->delayProcessMs > 0) {
-    ::Sleep(static_cast<unsigned long>(params->delayProcessMs));
-  }
-
-  SetLogLevel(params->logLevel);
-
-  if (exceptionHandler == nullptr) {
-    if (usvfs_dump_type != CrashDumpsType::None)
-      exceptionHandler = ::AddVectoredExceptionHandler(0, VEHandler);
-  } else {
-    spdlog::get("usvfs")->info("vectored exception handler already active");
-    // how did this happen??
-  }
-
-  spdlog::get("usvfs")->info(
-      "inithooks called {0} in process {1}:{2} (log level {3}, dump type {4}, dump "
-      "path {5})",
-      params->instanceName, winapi::ansi::getModuleFileName(nullptr),
-      ::GetCurrentProcessId(), static_cast<int>(params->logLevel),
-      static_cast<int>(params->crashDumpsType), params->crashDumpsPath);
+  // Called from the dynamically emitted APC stub, which has no x64 unwind metadata, so
+  // no C++ exception may escape across this extern "C" boundary.
+  ensureLogger("usvfs");
+  ensureLogger("hooks");
 
   try {
+    InitLoggingInternal(false, true);
+
+    if (parameters == nullptr) {
+      spdlog::get("usvfs")->error("inithooks called with null parameters");
+      return;
+    }
+
+    const usvfsParameters* params = reinterpret_cast<usvfsParameters*>(parameters);
+
+    // there is already a wait in the constructor of HookManager, but this one is useful
+    // to debug code here (from experience... ), should not wait twice since the second
+    // will return true immediately
+    if (params->debugMode) {
+      while (!::IsDebuggerPresent()) {
+        // wait for debugger to attach
+        ::Sleep(100);
+      }
+    }
+
+    usvfs_dump_type = params->crashDumpsType;
+    usvfs_dump_path =
+        ush::string_cast<std::wstring>(params->crashDumpsPath, ush::CodePage::UTF8);
+
+    if (params->delayProcessMs > 0) {
+      ::Sleep(static_cast<unsigned long>(params->delayProcessMs));
+    }
+
+    SetLogLevel(params->logLevel);
+
+    if (exceptionHandler == nullptr) {
+      if (usvfs_dump_type != CrashDumpsType::None)
+        exceptionHandler = ::AddVectoredExceptionHandler(0, VEHandler);
+    } else {
+      spdlog::get("usvfs")->info("vectored exception handler already active");
+      // how did this happen??
+    }
+
+    spdlog::get("usvfs")->info(
+        "inithooks called {0} in process {1}:{2} (log level {3}, dump type {4}, dump "
+        "path {5})",
+        params->instanceName, winapi::ansi::getModuleFileName(nullptr),
+        ::GetCurrentProcessId(), static_cast<int>(params->logLevel),
+        static_cast<int>(params->crashDumpsType), params->crashDumpsPath);
+
     std::vector<std::wstring> libraries;
     {
       // Released before loading the libraries, whose DllMain may connect or disconnect.
@@ -487,6 +497,8 @@ void __cdecl InitHooks(LPVOID parameters, size_t)
 
   } catch (const std::exception& e) {
     spdlog::get("usvfs")->debug("failed to initialise hooks: {0}", e.what());
+  } catch (...) {
+    spdlog::get("usvfs")->debug("failed to initialise hooks: unknown exception");
   }
 }
 

@@ -6,6 +6,7 @@
 #include <exceptionex.h>
 #include <gtest/gtest.h>
 #include <inject.h>
+#include <injectlib.h>
 #include <test_helpers.h>
 
 #include "tvfs_test.h"
@@ -137,4 +138,30 @@ TEST_F(USVFSTest, CrossBitnessInjectionWithoutValidThreadIsRefused)
   EXPECT_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child.hProcess,
                                     ::GetCurrentThread()),
                usage_error);
+}
+
+TEST_F(USVFSTest, InitHooksReturnsCleanlyOnInvalidInputInApc)
+{
+  const auto usvfsDll =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"));
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe"));
+
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  ASSERT_TRUE(::CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &startup, &child));
+  ON_BLOCK_EXIT([&]() {
+    ::TerminateProcess(child.hProcess, 1);
+    ::CloseHandle(child.hThread);
+    ::CloseHandle(child.hProcess);
+  });
+
+  ASSERT_NO_THROW(InjectLib::InjectDLL(child.hProcess, child.hThread, usvfsDll.c_str(),
+                                       "InitHooks", nullptr, 0));
+  ::ResumeThread(child.hThread);
+  ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(child.hProcess, 15000));
+  DWORD exitCode = STILL_ACTIVE;
+  ASSERT_TRUE(::GetExitCodeProcess(child.hProcess, &exitCode));
+  EXPECT_EQ(0u, exitCode);
 }
