@@ -6,11 +6,13 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(testinject_bin testinject_bin/main.cpp)
 usvfs_set_test_properties(testinject_bin FOLDER tinjectlib)
 
-# the same binary with user shadow stacks, which Windows supports for 64-bit code only
+# the same binary with Control Flow Guard and user shadow stacks, which Windows supports
+# together for 64-bit code
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_executable(testinject_bin_cet testinject_bin/main.cpp)
     usvfs_set_test_properties(testinject_bin_cet FOLDER tinjectlib)
-    target_link_options(testinject_bin_cet PRIVATE /CETCOMPAT)
+    target_compile_options(testinject_bin_cet PRIVATE /guard:cf)
+    target_link_options(testinject_bin_cet PRIVATE /CETCOMPAT /GUARD:CF)
 endif()
 
 add_library(testinject_dll SHARED testinject_dll/main.cpp testinject_dll/main.h)
