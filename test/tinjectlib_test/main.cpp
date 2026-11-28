@@ -152,54 +152,48 @@ TEST(InjectingTest, InjectionSkipInit)
   CloseHandle(thread);
 }
 
-TEST(InjectingTest, MissingInitBreaksIntoDebuggerAndContinuesCleanly)
+TEST(InjectingTest, MissingInitBreaksAndContinuesCleanly)
 {
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-  ASSERT_TRUE(::CreateProcessW(INJECT_BIN, nullptr, nullptr, nullptr, FALSE,
-                               CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS, nullptr,
-                               nullptr, &si, &pi));
-  ON_BLOCK_EXIT([&]() {
-    ::DebugActiveProcessStop(pi.dwProcessId);
-    ::TerminateProcess(pi.hProcess, 1);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-  });
-
-  ASSERT_NO_THROW(InjectLib::InjectDLL(pi.hProcess, pi.hThread, INJECT_LIB,
-                                       "__InitInvalid", nullptr, 0, false));
-  ::ResumeThread(pi.hThread);
-
-  bool sawStubBreakpoint = false;
-  DWORD exitCode         = STILL_ACTIVE;
-  for (DEBUG_EVENT event{}; ::WaitForDebugEvent(&event, 15000);) {
-    DWORD continueStatus = DBG_CONTINUE;
-    if (event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
-      const auto& record = event.u.Exception.ExceptionRecord;
-      if (record.ExceptionCode == EXCEPTION_BREAKPOINT ||
-          record.ExceptionCode == 0x4000001f /* STATUS_WX86_BREAKPOINT */) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQueryEx(pi.hProcess, record.ExceptionAddress, &mbi, sizeof(mbi)) ==
-                sizeof(mbi) &&
-            mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_EXECUTE_READ) {
-          sawStubBreakpoint = true;
-        }
-      } else {
-        ADD_FAILURE() << "unexpected exception in target: 0x" << std::hex
-                      << record.ExceptionCode;
-        continueStatus = DBG_EXCEPTION_NOT_HANDLED;
-      }
-    } else if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
-      exitCode = event.u.ExitProcess.dwExitCode;
-      ::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE);
-      break;
-    }
-    ::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, continueStatus);
+  // Without a handler, a required missing init function ends the process with
+  // STATUS_BREAKPOINT instead of running main().
+  {
+    HANDLE process, thread;
+    spawn(process, thread);
+    ASSERT_NO_THROW(InjectLib::InjectDLL(process, thread, INJECT_LIB, "__InitInvalid",
+                                         nullptr, 0, false));
+    ::ResumeThread(thread);
+    ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(process, 15000));
+    DWORD exitCode = STILL_ACTIVE;
+    ASSERT_TRUE(::GetExitCodeProcess(process, &exitCode));
+    // WOW64 translates an unhandled 32-bit int3 to STATUS_WX86_BREAKPOINT (0x4000001f)
+    EXPECT_TRUE(exitCode == static_cast<DWORD>(EXCEPTION_BREAKPOINT) ||
+                exitCode == 0x4000001fu)
+        << "unexpected exit code: 0x" << std::hex << exitCode;
+    ::CloseHandle(thread);
+    ::CloseHandle(process);
   }
 
-  EXPECT_TRUE(sawStubBreakpoint);
-  EXPECT_EQ(DLL_LOADED_EXIT_CODE, exitCode);
+  // When a handler (or debugger) steps past int3, execution jumps to the epilogue and
+  // returns cleanly from the APC rather than falling into zeroed memory. Testing via an
+  // in-process VEH avoids Windows 11 ARM64 Prism cross-process debug-port hangs.
+  {
+    ASSERT_TRUE(::SetEnvironmentVariableW(L"TESTINJECT_CONTINUE_BREAKPOINT", L"1"));
+    ON_BLOCK_EXIT([]() {
+      ::SetEnvironmentVariableW(L"TESTINJECT_CONTINUE_BREAKPOINT", nullptr);
+    });
+
+    HANDLE process, thread;
+    spawn(process, thread);
+    ASSERT_NO_THROW(InjectLib::InjectDLL(process, thread, INJECT_LIB, "__InitInvalid",
+                                         nullptr, 0, false));
+    ::ResumeThread(thread);
+    ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(process, 15000));
+    DWORD exitCode = STILL_ACTIVE;
+    ASSERT_TRUE(::GetExitCodeProcess(process, &exitCode));
+    EXPECT_EQ(DLL_LOADED_EXIT_CODE, exitCode);
+    ::CloseHandle(thread);
+    ::CloseHandle(process);
+  }
 }
 
 TEST(InjectingTest, InjectionWithoutThreadIsRefused)
