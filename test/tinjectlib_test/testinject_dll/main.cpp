@@ -21,6 +21,11 @@ void __cdecl InitComplexParam(LPVOID userData, size_t)
   }
 }
 
+void __cdecl InitNameOf20CharsMax(LPVOID, size_t)
+{
+  ExitProcess(10020);
+}
+
 BOOL APIENTRY DllMain(HMODULE, DWORD reasonForCall, LPVOID)
 {
   switch (reasonForCall) {
