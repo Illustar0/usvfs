@@ -52,6 +52,22 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
                           const usvfsParameters& parameters, HANDLE processHandle,
                           HANDLE threadHandle)
 {
+  if (threadHandle == nullptr || threadHandle == INVALID_HANDLE_VALUE) {
+    USVFS_THROW_EXCEPTION(usage_error()
+                          << ex_msg("injection needs the initial thread of a process "
+                                    "created suspended"));
+  }
+  const DWORD processId       = ::GetProcessId(processHandle);
+  const DWORD threadProcessId = ::GetProcessIdOfThread(threadHandle);
+  const DWORD threadId        = ::GetThreadId(threadHandle);
+  if (processId == 0 || threadProcessId == 0 || threadId == 0) {
+    throw ush::windows_error("failed to identify the process or thread to inject");
+  }
+  if (threadProcessId != processId) {
+    USVFS_THROW_EXCEPTION(usage_error()
+                          << ex_msg("the thread is not in the process to inject"));
+  }
+
 #ifdef _WIN64
   constexpr USHORT CURRENT_MACHINE = IMAGE_FILE_MACHINE_AMD64;
 #else
@@ -67,8 +83,7 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
   const bool sameBitness = (targetMachine == CURRENT_MACHINE);
 
   boost::filesystem::path binPath = boost::filesystem::path(applicationPath);
-  spdlog::get("usvfs")->info("injecting to process {} with {} bitness",
-                             ::GetProcessId(processHandle),
+  spdlog::get("usvfs")->info("injecting to process {} with {} bitness", processId,
                              sameBitness ? "same" : "different");
 
   if (sameBitness) {
@@ -99,7 +114,7 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
                          &parameters, sizeof(parameters));
 
     spdlog::get("usvfs")->info("injection to same bitness process {} successful",
-                               ::GetProcessId(processHandle));
+                               processId);
   } else {
     // first try platform specific proxy exe:
     static constexpr auto USVFS_PREFERED_EXE =
@@ -137,11 +152,10 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
                       .arg(L"--instance")
                       .arg(ush::string_cast<std::wstring>(parameters.instanceName))
                       .arg(L"--pid")
-                      .arg(GetProcessId(processHandle)));
+                      .arg(processId)
+                      .arg(L"--tid")
+                      .arg(threadId));
 
-    if (threadHandle != INVALID_HANDLE_VALUE) {
-      proxyProcess.arg("--tid").arg(GetThreadId(threadHandle));
-    }
     process::Result result = proxyProcess();
     if (!result.valid) {
       USVFS_THROW_EXCEPTION(unknown_error()
