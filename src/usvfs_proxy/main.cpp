@@ -146,8 +146,8 @@ int main(int argc, char** argv)
   try {
     std::string executable =
         getParameter<std::string>(arguments, "executable", "", true);
-    int pid = getParameter<int>(arguments, "pid", 0, true);
-    int tid = getParameter<int>(arguments, "tid", 0, true);
+    DWORD pid = getParameter<DWORD>(arguments, "pid", 0, true);
+    DWORD tid = getParameter<DWORD>(arguments, "tid", 0, true);
 
     logger->info("instance: {}", instance);
     logger->info("exe: {}", executable);
@@ -176,17 +176,29 @@ int main(int argc, char** argv)
     boost::filesystem::path p(winapi::wide::getModuleFileName(nullptr));
 
     if (executable.empty()) {
-      HANDLE processHandle = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+      HANDLE processHandle = ::OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
+                                               PROCESS_QUERY_LIMITED_INFORMATION,
+                                           FALSE, pid);
       if (processHandle == nullptr) {
         throw windows_error("failed to open the process to inject");
       }
+      ON_BLOCK_EXIT([processHandle]() {
+        ::CloseHandle(processHandle);
+      });
+
       HANDLE threadHandle = INVALID_HANDLE_VALUE;
       if (tid != 0) {
-        threadHandle = OpenThread(THREAD_ALL_ACCESS, FALSE, tid);
+        threadHandle = ::OpenThread(
+            THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
         if (threadHandle == nullptr) {
           throw windows_error("failed to open the thread to inject through");
         }
       }
+      ON_BLOCK_EXIT([threadHandle]() {
+        if (threadHandle != INVALID_HANDLE_VALUE && threadHandle != nullptr) {
+          ::CloseHandle(threadHandle);
+        }
+      });
 
       BOOL blacklisted         = FALSE;
       const std::wstring image = queryProcessImagePath(processHandle);
@@ -225,8 +237,13 @@ int main(int argc, char** argv)
       }
 
       if (!blacklisted) {
-        usvfs::injectProcess(p.parent_path().wstring(), params.first->makeLocal(),
-                             process.processInfo);
+        try {
+          usvfs::injectProcess(p.parent_path().wstring(), params.first->makeLocal(),
+                               process.processInfo);
+        } catch (...) {
+          ::TerminateProcess(process.processInfo.hProcess, 1);
+          throw;
+        }
       }
 
       ResumeThread(process.processInfo.hThread);

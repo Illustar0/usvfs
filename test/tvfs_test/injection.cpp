@@ -165,3 +165,91 @@ TEST_F(USVFSTest, InitHooksReturnsCleanlyOnInvalidInputInApc)
   ASSERT_TRUE(::GetExitCodeProcess(child.hProcess, &exitCode));
   EXPECT_EQ(0u, exitCode);
 }
+
+TEST_F(USVFSTest, CrossBitnessInjectionThroughProxySucceeds)
+{
+  const auto libPath =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
+          .parent_path();
+  const std::wstring path = readEnvironmentVariable(L"Path");
+  ASSERT_TRUE(
+      ::SetEnvironmentVariableW(L"Path", (libPath.wstring() + L";" + path).c_str()));
+  ON_BLOCK_EXIT([&]() {
+    ::SetEnvironmentVariableW(L"Path", path.c_str());
+  });
+
+  const auto instanceName = std::format("usvfs_xbit_{}", ::GetCurrentProcessId());
+  const auto parameters   = defaultUsvfsParams(instanceName.c_str());
+  usvfsSetDebugMode(parameters.get(), false);
+  ASSERT_TRUE(usvfsCreateVFS(parameters.get()));
+  ON_BLOCK_EXIT([]() {
+    usvfsDisconnectVFS();
+  });
+
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  ASSERT_TRUE(::CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &startup, &child));
+  ON_BLOCK_EXIT([&]() {
+    ::TerminateProcess(child.hProcess, 1);
+    ::CloseHandle(child.hThread);
+    ::CloseHandle(child.hProcess);
+  });
+
+  ASSERT_NO_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child));
+  ::ResumeThread(child.hThread);
+  ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(child.hProcess, 15000));
+  DWORD exitCode = STILL_ACTIVE;
+  ASSERT_TRUE(::GetExitCodeProcess(child.hProcess, &exitCode));
+  EXPECT_EQ(0u, exitCode);
+}
+
+TEST_F(USVFSTest, CreateProcessHookedClosesHandlesWhenInjectionFails)
+{
+  const auto libPath =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
+          .parent_path();
+  const std::wstring path = readEnvironmentVariable(L"Path");
+  ASSERT_TRUE(
+      ::SetEnvironmentVariableW(L"Path", (libPath.wstring() + L";" + path).c_str()));
+  ON_BLOCK_EXIT([&]() {
+    ::SetEnvironmentVariableW(L"Path", path.c_str());
+  });
+
+  const auto instanceName = std::format("usvfs_fail_clean_{}", ::GetCurrentProcessId());
+  const auto parameters   = defaultUsvfsParams(instanceName.c_str());
+  usvfsSetDebugMode(parameters.get(), false);
+  ASSERT_TRUE(usvfsCreateVFS(parameters.get()));
+  ON_BLOCK_EXIT([]() {
+    usvfsDisconnectVFS();
+  });
+
+  // An empty DACL denies OpenThread() to usvfs_proxy while CreateProcessW() still
+  // succeeds and returns handles to the parent.
+  SECURITY_DESCRIPTOR sd{};
+  ASSERT_TRUE(::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+  ACL emptyAcl{};
+  ASSERT_TRUE(::InitializeAcl(&emptyAcl, sizeof(emptyAcl), ACL_REVISION));
+  ASSERT_TRUE(::SetSecurityDescriptorDacl(&sd, TRUE, &emptyAcl, FALSE));
+  SECURITY_ATTRIBUTES denyThreadAccess{sizeof(SECURITY_ATTRIBUTES), &sd, FALSE};
+
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+
+  DWORD handlesBefore = 0;
+  ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &handlesBefore));
+
+  EXPECT_FALSE(usvfsCreateProcessHooked(exe.c_str(), nullptr, nullptr,
+                                        &denyThreadAccess, FALSE, 0, nullptr, nullptr,
+                                        &startup, &child));
+  EXPECT_EQ(nullptr, child.hProcess);
+  EXPECT_EQ(nullptr, child.hThread);
+
+  DWORD handlesAfter = 0;
+  ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &handlesAfter));
+  EXPECT_EQ(handlesBefore, handlesAfter);
+}
