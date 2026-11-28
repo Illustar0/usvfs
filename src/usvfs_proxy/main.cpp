@@ -21,7 +21,6 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include "pch.h"
 #include <../usvfs_dll/hookcontext.h>
-#include <Psapi.h>
 #include <WinUser.h>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
@@ -93,6 +92,25 @@ static void exceptionDialog(int line, int num, ...)
   MessageBox(NULL, wstr.data(), NULL, MB_OK);
 
   va_end(args);
+}
+
+/// Queries the Win32 image path of `process` from the kernel, which succeeds even while
+/// the process is still suspended before loader initialization. Returns an empty string
+/// if the path cannot be queried.
+static std::wstring queryProcessImagePath(HANDLE process)
+{
+  std::wstring buffer(MAX_PATH, L'\0');
+  for (;;) {
+    auto size = static_cast<DWORD>(buffer.size());
+    if (::QueryFullProcessImageNameW(process, 0, buffer.data(), &size)) {
+      buffer.resize(size);
+      return buffer;
+    }
+    if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+      return {};
+    }
+    buffer.resize(buffer.size() * 2);
+  }
 }
 
 int main(int argc, char** argv)
@@ -170,12 +188,12 @@ int main(int argc, char** argv)
         }
       }
 
-      BOOL blacklisted = FALSE;
-      TCHAR szModName[MAX_PATH];
+      BOOL blacklisted         = FALSE;
+      const std::wstring image = queryProcessImagePath(processHandle);
 
-      if (GetModuleFileNameEx(processHandle, NULL, szModName,
-                              sizeof(szModName) / sizeof(TCHAR))) {
-        const auto appName = usvfs::shared::string_cast<std::string>(szModName);
+      if (!image.empty()) {
+        const auto appName = usvfs::shared::string_cast<std::string>(
+            image, usvfs::shared::CodePage::UTF8);
 
         if (params.first->executableBlacklisted(appName, {})) {
           logger->info("not injecting {} as application is blacklisted", appName);

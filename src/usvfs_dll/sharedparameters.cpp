@@ -150,7 +150,9 @@ void SharedParameters::registerProcess(DWORD pid)
 
   FILETIME creation;
   if (!readCreationTime(process, creation)) {
-    spdlog::get("usvfs")->error("cannot read creation time of process {}", pid);
+    if (const auto logger = spdlog::get("usvfs")) {
+      logger->error("cannot read creation time of process {}", pid);
+    }
     return;
   }
 
@@ -172,7 +174,9 @@ void SharedParameters::unregisterProcess(DWORD pid)
     }
   }
 
-  spdlog::get("usvfs")->error("cannot unregister process {}, not in list", pid);
+  if (const auto logger = spdlog::get("usvfs")) {
+    logger->error("cannot unregister process {}, not in list", pid);
+  }
 }
 
 void SharedParameters::removeExitedProcesses()
@@ -244,7 +248,9 @@ bool SharedParameters::executableBlacklisted(const std::string& appName,
   }
 
   if (blacklisted) {
-    spdlog::get("usvfs")->info(log);
+    if (const auto logger = spdlog::get("usvfs")) {
+      logger->info(log);
+    }
     return true;
   }
 
