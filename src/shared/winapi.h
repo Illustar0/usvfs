@@ -424,6 +424,16 @@ struct OSVersion
 
 OSVersion getOSVersion();
 
+/**
+ * @brief retrieve the user-mode machine architecture (IMAGE_FILE_MACHINE_*) of a
+ * process
+ * @param process handle to the process, with PROCESS_QUERY_LIMITED_INFORMATION access
+ * @return IMAGE_FILE_MACHINE_* constant identifying the user-mode execution
+ * architecture
+ * @throws usvfs::shared::windows_error if the architecture cannot be determined
+ */
+USHORT getProcessMachine(HANDLE process);
+
 }  // namespace winapi::ex
 
 namespace winapi::ex::ansi

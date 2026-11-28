@@ -15,9 +15,11 @@ using namespace usvfs::shared;
 using namespace InjectLib;
 
 #if BOOST_ARCH_X86_64
-static const wchar_t INJECT_BIN[] = L"testinject_bin_x64.exe";
+static const wchar_t INJECT_BIN[]       = L"testinject_bin_x64.exe";
+static const wchar_t OTHER_INJECT_BIN[] = L"testinject_bin_x86.exe";
 #else
-static const wchar_t INJECT_BIN[] = L"testinject_bin_x86.exe";
+static const wchar_t INJECT_BIN[]       = L"testinject_bin_x86.exe";
+static const wchar_t OTHER_INJECT_BIN[] = L"testinject_bin_x64.exe";
 #endif
 
 #if BOOST_ARCH_X86_64
@@ -197,6 +199,22 @@ TEST(InjectingTest, InjectionThroughThreadOfAnotherProcessIsRefused)
   const ProcessGuard otherGuard{{otherProcess, otherThread, 0, 0}};
 
   EXPECT_THROW(InjectLib::InjectDLL(process, otherThread, INJECT_LIB), usage_error);
+}
+
+TEST(InjectingTest, InjectionIntoProcessOfDifferentArchitectureIsRefused)
+{
+  if (!boost::filesystem::exists(OTHER_INJECT_BIN)) {
+    GTEST_SKIP() << "other-architecture test binary is not built";
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  ASSERT_TRUE(::CreateProcessW(OTHER_INJECT_BIN, nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &si, &pi));
+  const ProcessGuard guard{pi};
+
+  EXPECT_THROW(InjectLib::InjectDLL(pi.hProcess, pi.hThread, INJECT_LIB), usage_error);
 }
 
 /// Lists the base address and size of every region of private memory in the process.

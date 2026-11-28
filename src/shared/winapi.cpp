@@ -209,6 +209,23 @@ OSVersion getOSVersion()
   return result;
 }
 
+USHORT getProcessMachine(HANDLE process)
+{
+  PROCESS_MACHINE_INFORMATION machineInfo{};
+  if (::GetProcessInformation(process, ProcessMachineTypeInfo, &machineInfo,
+                              sizeof(machineInfo))) {
+    return machineInfo.ProcessMachine;
+  }
+
+  USHORT processMachine = IMAGE_FILE_MACHINE_UNKNOWN;
+  USHORT nativeMachine  = IMAGE_FILE_MACHINE_UNKNOWN;
+  if (!::IsWow64Process2(process, &processMachine, &nativeMachine)) {
+    throw usvfs::shared::windows_error(
+        "failed to determine the architecture of the process");
+  }
+  return processMachine != IMAGE_FILE_MACHINE_UNKNOWN ? processMachine : nativeMachine;
+}
+
 }  // namespace winapi::ex
 
 namespace winapi::ex::ansi
