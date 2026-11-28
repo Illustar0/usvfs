@@ -208,12 +208,10 @@ TEST_F(USVFSTest, CrossBitnessInjectionThroughProxySucceeds)
 
 TEST_F(USVFSTest, CreateProcessHookedClosesHandlesWhenInjectionFails)
 {
-  const auto libPath =
-      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
-          .parent_path();
+  // Without lib on Path, the other-bitness proxy fails to load its usvfs dll regardless
+  // of caller privileges (such as SeDebugPrivilege on CI runners).
   const std::wstring path = readEnvironmentVariable(L"Path");
-  ASSERT_TRUE(
-      ::SetEnvironmentVariableW(L"Path", (libPath.wstring() + L";" + path).c_str()));
+  ASSERT_TRUE(::SetEnvironmentVariableW(L"Path", L""));
   ON_BLOCK_EXIT([&]() {
     ::SetEnvironmentVariableW(L"Path", path.c_str());
   });
@@ -226,30 +224,30 @@ TEST_F(USVFSTest, CreateProcessHookedClosesHandlesWhenInjectionFails)
     usvfsDisconnectVFS();
   });
 
-  // An empty DACL denies OpenThread() to usvfs_proxy while CreateProcessW() still
-  // succeeds and returns handles to the parent.
-  SECURITY_DESCRIPTOR sd{};
-  ASSERT_TRUE(::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
-  ACL emptyAcl{};
-  ASSERT_TRUE(::InitializeAcl(&emptyAcl, sizeof(emptyAcl), ACL_REVISION));
-  ASSERT_TRUE(::SetSecurityDescriptorDacl(&sd, TRUE, &emptyAcl, FALSE));
-  SECURITY_ATTRIBUTES denyThreadAccess{sizeof(SECURITY_ATTRIBUTES), &sd, FALSE};
-
   const auto exe = test::path_of_test_bin(
       test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
   STARTUPINFOW startup{sizeof(startup)};
-  PROCESS_INFORMATION child{};
+
+  // Warm up one-time OS caches opened on the first CreateProcessW() call in a process.
+  PROCESS_INFORMATION warmup{};
+  ASSERT_FALSE(usvfsCreateProcessHooked(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                                        0, nullptr, nullptr, &startup, &warmup));
 
   DWORD handlesBefore = 0;
   ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &handlesBefore));
 
-  EXPECT_FALSE(usvfsCreateProcessHooked(exe.c_str(), nullptr, nullptr,
-                                        &denyThreadAccess, FALSE, 0, nullptr, nullptr,
-                                        &startup, &child));
-  EXPECT_EQ(nullptr, child.hProcess);
-  EXPECT_EQ(nullptr, child.hThread);
+  constexpr int ATTEMPTS = 8;
+  for (int i = 0; i < ATTEMPTS; ++i) {
+    PROCESS_INFORMATION child{INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 1, 1};
+    EXPECT_FALSE(usvfsCreateProcessHooked(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                                          0, nullptr, nullptr, &startup, &child));
+    EXPECT_EQ(nullptr, child.hProcess);
+    EXPECT_EQ(nullptr, child.hThread);
+  }
 
   DWORD handlesAfter = 0;
   ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &handlesAfter));
-  EXPECT_EQ(handlesBefore, handlesAfter);
+  // Each leaked failure leaves 2 handles (+16 over 8 attempts); allow tiny OS
+  // threadpool noise on virtualized CI runners.
+  EXPECT_LE(handlesAfter, handlesBefore + 2);
 }
