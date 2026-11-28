@@ -52,38 +52,20 @@ void usvfs::injectProcess(const std::wstring& applicationPath,
                           const usvfsParameters& parameters, HANDLE processHandle,
                           HANDLE threadHandle)
 {
-  bool proc64      = false;
-  bool sameBitness = false;
-  {
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    BOOL wow64;
-    IsWow64Process(processHandle, &wow64);
-    if (wow64) {
-      // process is running under wow64 so it has to be a 32bit process running on 64bit
-      // windows
-      proc64 = false;
-      BOOL temp;
-      IsWow64Process(GetCurrentProcess(), &temp);
-      sameBitness = temp == TRUE;
-    } else {
-      BOOL selfWow64;
-      IsWow64Process(GetCurrentProcess(), &selfWow64);
-      if (selfWow64) {
-        // WE are a 32 bit process running on 64bit windows. the other process isn't, so
-        // its 64bit
-        proc64 = true;
-      } else {
-        sameBitness = true;
-        // we have the same bitness as that other process, but which is it?
 #ifdef _WIN64
-        proc64 = true;
+  constexpr USHORT CURRENT_MACHINE = IMAGE_FILE_MACHINE_AMD64;
 #else
-        proc64 = false;
+  constexpr USHORT CURRENT_MACHINE = IMAGE_FILE_MACHINE_I386;
 #endif
-      }
-    }
+  const USHORT targetMachine = winapi::ex::getProcessMachine(processHandle);
+  if (targetMachine != IMAGE_FILE_MACHINE_AMD64 &&
+      targetMachine != IMAGE_FILE_MACHINE_I386) {
+    USVFS_THROW_EXCEPTION(
+        incompatibility_error() << ex_msg(std::format(
+            "unsupported target process architecture: {:#x}", targetMachine)));
   }
+  const bool sameBitness = (targetMachine == CURRENT_MACHINE);
+
   boost::filesystem::path binPath = boost::filesystem::path(applicationPath);
   spdlog::get("usvfs")->info("injecting to process {} with {} bitness",
                              ::GetProcessId(processHandle),

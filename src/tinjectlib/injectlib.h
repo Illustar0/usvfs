@@ -27,7 +27,8 @@ namespace InjectLib
 
 /**
  * @brief inject a dll into the target process
- * @param processHandle handle of the process to inject to
+ * @param processHandle handle of the process to inject to. Throws usage_error if its
+ * architecture differs from the caller's
  * @param threadHandle handle of the initial thread of the process, which was created
  * suspended and has not run yet. The dll is loaded, and its init function called, by an
  * APC that this thread runs once it is resumed, as soon as the loader has initialized

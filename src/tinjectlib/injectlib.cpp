@@ -31,6 +31,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "injectlib.h"
 #include <exceptionex.h>
 #include <stringcast.h>
+#include <winapi.h>
 // local version of asmjit with warning suppression
 #include "asmjit_sane.h"
 
@@ -39,8 +40,10 @@ using namespace usvfs::shared;
 
 #if BOOST_ARCH_X86_64
 using namespace x86;
+constexpr USHORT CURRENT_MACHINE = IMAGE_FILE_MACHINE_AMD64;
 #elif BOOST_ARCH_X86_32
 using namespace asmjit::x86;
+constexpr USHORT CURRENT_MACHINE = IMAGE_FILE_MACHINE_I386;
 #else
 #error "unsupported architecture"
 #endif
@@ -253,6 +256,10 @@ void InjectLib::InjectDLL(HANDLE processHandle, HANDLE threadHandle, LPCWSTR dll
   if (threadProcessId != processId) {
     USVFS_THROW_EXCEPTION(usage_error()
                           << ex_msg("the thread is not in the process to inject"));
+  }
+  if (winapi::ex::getProcessMachine(processHandle) != CURRENT_MACHINE) {
+    USVFS_THROW_EXCEPTION(
+        usage_error() << ex_msg("the process to inject has a different architecture"));
   }
 
   RemoteMemory remoteData = copyToProcess(
