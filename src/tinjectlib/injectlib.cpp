@@ -143,10 +143,11 @@ void emitInjectionRoutine(X86Assembler& assembler, LPCSTR initFunction,
   assembler.ret(imm(4));
 #endif
 
-  // a missing init function that may not be skipped breaks into an attached debugger,
-  // or else ends the process
+  // a missing init function that may not be skipped breaks into an attached debugger
+  // (which can continue cleanly) or else ends the process
   assembler.bind(missingInit);
   assembler.int3();
+  assembler.jmp(done);
 }
 
 /// Frees memory that VirtualAllocEx allocated in `process`.
