@@ -33,17 +33,10 @@ static const wchar_t INJECT_LIB[] = L"testinject_dll_x86.dll";
 static const DWORD DLL_LOADED_EXIT_CODE = 10003;
 static const DWORD INIT_RAN_EXIT_CODE   = 10004;
 
-static std::shared_ptr<spdlog::logger> logger()
-{
-  std::shared_ptr<spdlog::logger> result = spdlog::get("test");
-  if (result.get() == nullptr) {
-    result = spdlog::stdout_logger_mt("test");
-  }
-  return result;
-}
-
 bool spawn(HANDLE& processHandle, HANDLE& threadHandle)
 {
+  ::SetEnvironmentVariableW(L"TESTINJECT_INIT_RAN", nullptr);
+
   STARTUPINFO si;
   ::ZeroMemory(&si, sizeof(si));
   si.cb = sizeof(si);
@@ -64,7 +57,9 @@ bool spawn(HANDLE& processHandle, HANDLE& threadHandle)
 
 TEST(InjectingTest, InjectionNoInit)
 {
-  // Verify lib can inject without a init function
+  // Verify lib can inject without a init function, even if the parent environment
+  // carries a stale marker from an earlier run
+  ::SetEnvironmentVariableW(L"TESTINJECT_INIT_RAN", L"1");
 
   HANDLE process, thread;
   spawn(process, thread);
@@ -358,6 +353,8 @@ static bool isUserShadowStackAvailable()
 /// if `isStrict`, or else in the compatibility mode that CETCOMPAT gives it.
 static PROCESS_INFORMATION spawnWithShadowStacks(bool isStrict)
 {
+  ::SetEnvironmentVariableW(L"TESTINJECT_INIT_RAN", nullptr);
+
   STARTUPINFOEXW startupInfo{};
   startupInfo.StartupInfo.cb = sizeof(startupInfo);
   DWORD creationFlags        = CREATE_SUSPENDED;
@@ -399,6 +396,12 @@ static PROCESS_INFORMATION spawnWithShadowStacks(bool isStrict)
 static void expectInjectionUnderShadowStacks(bool isStrict)
 {
   const ProcessGuard process{spawnWithShadowStacks(isStrict)};
+
+  PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY cfgPolicy{};
+  ASSERT_TRUE(GetProcessMitigationPolicy(process.info.hProcess,
+                                         ProcessControlFlowGuardPolicy, &cfgPolicy,
+                                         sizeof(cfgPolicy)));
+  ASSERT_TRUE(cfgPolicy.EnableControlFlowGuard);
 
   PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
   ASSERT_TRUE(GetProcessMitigationPolicy(
