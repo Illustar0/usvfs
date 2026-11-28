@@ -63,3 +63,48 @@ TEST_F(USVFSTest, InjectionFailsWhenTheProxyFails)
   EXPECT_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child),
                unknown_error);
 }
+
+// A blacklisted process of the other bitness is checked inside the proxy, whose static
+// spdlog registry is separate from usvfs_dll's, and must exit cleanly without
+// injecting.
+TEST_F(USVFSTest, ProxySkipsBlacklistedProcess)
+{
+  const auto libPath =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"))
+          .parent_path();
+  const std::wstring path = readEnvironmentVariable(L"Path");
+  ASSERT_TRUE(
+      ::SetEnvironmentVariableW(L"Path", (libPath.wstring() + L";" + path).c_str()));
+  ON_BLOCK_EXIT([&]() {
+    ::SetEnvironmentVariableW(L"Path", path.c_str());
+  });
+
+  const auto instanceName = std::format("usvfs_blacklist_{}", ::GetCurrentProcessId());
+  const auto parameters   = defaultUsvfsParams(instanceName.c_str());
+  usvfsSetDebugMode(parameters.get(), false);
+  ASSERT_TRUE(usvfsCreateVFS(parameters.get()));
+  ON_BLOCK_EXIT([]() {
+    usvfsDisconnectVFS();
+  });
+
+  const auto exe = test::path_of_test_bin(
+      test::platform_dependant_executable("testinject_bin", "exe", OTHER_PLATFORM));
+  usvfsBlacklistExecutable(exe.filename().c_str());
+
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  ASSERT_TRUE(::CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED, nullptr, nullptr, &startup, &child));
+  ON_BLOCK_EXIT([&]() {
+    ::TerminateProcess(child.hProcess, 1);
+    ::CloseHandle(child.hThread);
+    ::CloseHandle(child.hProcess);
+  });
+
+  ASSERT_NO_THROW(usvfs::injectProcess(libPath.wstring(), *parameters, child));
+  ::ResumeThread(child.hThread);
+  ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(child.hProcess, 15000));
+  DWORD exitCode = STILL_ACTIVE;
+  ASSERT_TRUE(::GetExitCodeProcess(child.hProcess, &exitCode));
+  EXPECT_EQ(0u, exitCode);
+}
