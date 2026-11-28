@@ -157,6 +157,56 @@ TEST(InjectingTest, InjectionSkipInit)
   CloseHandle(thread);
 }
 
+TEST(InjectingTest, MissingInitBreaksIntoDebuggerAndContinuesCleanly)
+{
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  ASSERT_TRUE(::CreateProcessW(INJECT_BIN, nullptr, nullptr, nullptr, FALSE,
+                               CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS, nullptr,
+                               nullptr, &si, &pi));
+  ON_BLOCK_EXIT([&]() {
+    ::DebugActiveProcessStop(pi.dwProcessId);
+    ::TerminateProcess(pi.hProcess, 1);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+  });
+
+  ASSERT_NO_THROW(InjectLib::InjectDLL(pi.hProcess, pi.hThread, INJECT_LIB,
+                                       "__InitInvalid", nullptr, 0, false));
+  ::ResumeThread(pi.hThread);
+
+  bool sawStubBreakpoint = false;
+  DWORD exitCode         = STILL_ACTIVE;
+  for (DEBUG_EVENT event{}; ::WaitForDebugEvent(&event, 15000);) {
+    DWORD continueStatus = DBG_CONTINUE;
+    if (event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+      const auto& record = event.u.Exception.ExceptionRecord;
+      if (record.ExceptionCode == EXCEPTION_BREAKPOINT ||
+          record.ExceptionCode == 0x4000001f /* STATUS_WX86_BREAKPOINT */) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQueryEx(pi.hProcess, record.ExceptionAddress, &mbi, sizeof(mbi)) ==
+                sizeof(mbi) &&
+            mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_EXECUTE_READ) {
+          sawStubBreakpoint = true;
+        }
+      } else {
+        ADD_FAILURE() << "unexpected exception in target: 0x" << std::hex
+                      << record.ExceptionCode;
+        continueStatus = DBG_EXCEPTION_NOT_HANDLED;
+      }
+    } else if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+      exitCode = event.u.ExitProcess.dwExitCode;
+      ::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE);
+      break;
+    }
+    ::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, continueStatus);
+  }
+
+  EXPECT_TRUE(sawStubBreakpoint);
+  EXPECT_EQ(DLL_LOADED_EXIT_CODE, exitCode);
+}
+
 TEST(InjectingTest, InjectionWithoutThreadIsRefused)
 {
   EXPECT_THROW(
