@@ -90,7 +90,7 @@ jobs:
     strategy:
       matrix:
         arch: [x86, x64]
-    runs-on: windows-2022
+    runs-on: windows-2025
     steps:
       - name: Set environmental variables
         shell: bash
@@ -129,7 +129,7 @@ jobs:
           key: vcpkg-${{ matrix.arch }}-${{ env.RUNNER_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
           restore-keys: vcpkg-${{ matrix.arch }}-${{ env.RUNNER_IMAGE_VERSION }}-
 
-      - run: cmake --preset vs2022-windows-${{ matrix.arch }} -B build_${{ matrix.arch }} "-DCMAKE_INSTALL_PREFIX=install"
+      - run: cmake --preset vs2026-windows-${{ matrix.arch }} -B build_${{ matrix.arch }} "-DCMAKE_INSTALL_PREFIX=install"
       - run: cmake --build build_${{ matrix.arch }} --config Release --target INSTALL
 
       - uses: actions/upload-artifact@v7
@@ -142,7 +142,7 @@ jobs:
   package:
     name: Package USVFS
     needs: build
-    runs-on: windows-2022
+    runs-on: windows-2025
     steps:
       # checkout for the LICENSE
       - uses: actions/checkout@v7

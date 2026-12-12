@@ -17,7 +17,7 @@ jobs:
       matrix:
         arch: [x86, x64]
         config: [Debug, Release]
-    runs-on: windows-2022
+    runs-on: windows-2025
     steps:
       # set VCPKG Root
       - name: "Set environmental variables"
@@ -39,7 +39,7 @@ jobs:
           restore-keys: vcpkg-${{ matrix.arch }}-${{ env.RUNNER_IMAGE_VERSION }}-
 
       # configure
-      - run: cmake --preset vs2022-windows-${{ matrix.arch }} -B build_${{ matrix.arch }} "-DCMAKE_INSTALL_PREFIX=install/${{ matrix.config }}"
+      - run: cmake --preset vs2026-windows-${{ matrix.arch }} -B build_${{ matrix.arch }} "-DCMAKE_INSTALL_PREFIX=install/${{ matrix.config }}"
 
       # build
       - run: cmake --build build_${{ matrix.arch }} --config ${{ matrix.config }} --target INSTALL
