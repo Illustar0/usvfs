@@ -19,12 +19,12 @@ and thus receives serious real world testing.
 You will need `cmake`, Python 3+ and `vcpkg` to build USVFS:
 
 ```pwsh
-cmake --preset vs2022-windows-x64
-cmake --build --preset vs2022-windows-x64 --config Release
+cmake --preset vs2026-windows-x64
+cmake --build --preset vs2026-windows-x64 --config Release
 
 # only if you need to hook x86 applications
-cmake --preset vs2022-windows-x86
-cmake --build --preset vs2022-windows-x86 --config Release
+cmake --preset vs2026-windows-x86
+cmake --build --preset vs2026-windows-x86 --config Release
 ```
 
 ## Comparison to symbolic links
