@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <nt_case.h>
 #include <string_view>
 #include <unordered_map>
 
@@ -525,10 +526,12 @@ private:
   // the drive the redirection tree keys it by.
   static shared::DosPath localDrivePath(const shared::DosPath& path)
   {
+    if (!path.isUnc()) {
+      return path;
+    }
     const std::wstring_view text = path.str();
     for (const std::wstring_view host : {LR"(\\localhost\)", LR"(\\127.0.0.1\)"}) {
-      if (text.size() < host.size() ||
-          _wcsnicmp(text.data(), host.data(), host.size()) != 0) {
+      if (!shared::ntCiStartsWith(text, host)) {
         continue;
       }
       // "C$" followed by nothing or the path on the drive

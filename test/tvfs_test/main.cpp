@@ -385,6 +385,34 @@ private:
   const std::wstring original = winapi::wide::getCurrentDirectory();
 };
 
+TEST_F(USVFSTest, OnlyLocalAdministrativeSharesUseTheDriveMapping)
+{
+  auto params = defaultUsvfsParams();
+  std::unique_ptr<usvfs::HookContext> ctx(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_NE(nullptr, ctx);
+  constexpr auto drive       = LR"(C:\usvfs_virtual\Data\plugin.esp)";
+  const DWORD fileAttributes = ::GetFileAttributesW(REAL_FILEW);
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, fileAttributes);
+  ASSERT_TRUE(ctx->vfs().addFile(drive, REAL_FILEW));
+  for (const auto path : {drive, LR"(\\LOCALHOST\c$\usvfs_virtual\Data\plugin.esp)",
+                          LR"(\\LoCaLhOsT\C$\usvfs_virtual\Data\plugin.esp)",
+                          LR"(\\127.0.0.1\C$\usvfs_virtual\Data\plugin.esp)"}) {
+    EXPECT_EQ(fileAttributes, usvfs::hook_GetFileAttributesW(path)) << path;
+  }
+
+  // Give the UNC keys distinct local targets so these checks need no network share.
+  const DWORD directoryAttributes = ::GetFileAttributesW(REAL_DIRW);
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, directoryAttributes);
+  ASSERT_NE(fileAttributes, directoryAttributes);
+  for (const auto path : {LR"(\\localhost\share\usvfs_virtual\Data\plugin.esp)",
+                          LR"(\\otherhost\C$\usvfs_virtual\Data\plugin.esp)",
+                          LR"(\\localhost\C$extra\usvfs_virtual\Data\plugin.esp)"}) {
+    ASSERT_TRUE(ctx->vfs().addDirectory(path, REAL_DIRW));
+    EXPECT_EQ(directoryAttributes, usvfs::hook_GetFileAttributesW(path)) << path;
+  }
+}
+
 TEST(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
 {
   usvfsInitLogging();

@@ -43,6 +43,9 @@ public:
   // relative to a directory handle or a device's.
   static std::optional<DosPath> fromNt(std::wstring_view path);
 
+  // Whether the normalized path names a UNC share.
+  bool isUnc() const;
+
   // "C:\dir" or "\\server\share\dir"
   const std::wstring& str() const { return m_path; }
 
@@ -60,8 +63,6 @@ public:
 
 private:
   explicit DosPath(std::wstring path);
-
-  bool isUnc() const;
 
   std::wstring m_path;
 };

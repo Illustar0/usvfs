@@ -67,6 +67,22 @@ TEST(DosPathTest, NormalizesUncPath)
             dosForm(DosPath::fromWin32(LR"(\\server\share\x\..\y)")));
 }
 
+TEST(DosPathTest, ClassifiesDriveAndUncPathsAcrossPrefixes)
+{
+  for (const auto& path :
+       {DosPath::fromWin32(LR"(C:\Data)"), DosPath::fromWin32(LR"(\\?\C:\Data)"),
+        DosPath::fromNt(LR"(\??\C:\Data)")}) {
+    ASSERT_TRUE(path);
+    EXPECT_FALSE(path->isUnc()) << path->str();
+  }
+  for (const auto& path : {DosPath::fromWin32(LR"(\\server\share\Data)"),
+                           DosPath::fromWin32(LR"(\\?\UNC\server\share\Data)"),
+                           DosPath::fromNt(LR"(\??\UNC\server\share\Data)")}) {
+    ASSERT_TRUE(path);
+    EXPECT_TRUE(path->isUnc()) << path->str();
+  }
+}
+
 TEST(DosPathTest, ResolvesRelativePathAgainstCurrentDirectory)
 {
   EXPECT_EQ(LR"(C:\Game\Data\plugin.esp)",
