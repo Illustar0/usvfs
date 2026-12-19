@@ -25,6 +25,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include <test_helpers.h>
 
+#include <algorithm>
 #include <barrier>
 #include <climits>
 #include <cstdlib>
@@ -658,11 +659,42 @@ TEST_F(USVFSTest, NtQueryObjectVirtualFile)
                            information->Name.Length / sizeof(wchar_t)));
   }
 
+  const auto expectedName   = c_drive_device + L"np.exe";
+  const auto expectedLength = static_cast<ULONG>(
+      sizeof(OBJECT_NAME_INFORMATION) + (expectedName.size() + 1) * sizeof(WCHAR));
+  const ULONG intermediateLength = expectedLength + sizeof(WCHAR);
   {
-    // expected length is sizeof struct + size of path (in bytes), including the
-    // null-character
-    const auto expectedLength =
-        sizeof(OBJECT_NAME_INFORMATION) + c_drive_device.size() * 2 + 12 + 2;
+    char buffer[2048];
+    ULONG physicalLength = 0;
+    ASSERT_EQ(STATUS_SUCCESS, ::NtQueryObject(hdl, ObjectNameInformation, buffer,
+                                              sizeof(buffer), &physicalLength));
+    ASSERT_GT(physicalLength, intermediateLength);
+  }
+
+  constexpr ULONG largeLength = sizeof(OBJECT_NAME_INFORMATION) + 65536;
+  for (const ULONG length : {largeLength, intermediateLength, expectedLength}) {
+    SCOPED_TRACE(length);
+    std::vector<char> buffer(length + 16, '\x55');
+    ULONG returnedLength = 0;
+    ASSERT_EQ(STATUS_SUCCESS,
+              usvfs::hook_NtQueryObject(hdl, ObjectNameInformation, buffer.data(),
+                                        length, &returnedLength));
+    EXPECT_EQ(expectedLength, returnedLength);
+    EXPECT_TRUE(std::all_of(buffer.begin() + length, buffer.end(), [](char value) {
+      return value == '\x55';
+    }));
+
+    const auto& name =
+        reinterpret_cast<const OBJECT_NAME_INFORMATION*>(buffer.data())->Name;
+    ASSERT_EQ(reinterpret_cast<WCHAR*>(buffer.data() + sizeof(OBJECT_NAME_INFORMATION)),
+              name.Buffer);
+    EXPECT_EQ(expectedName.size() * sizeof(WCHAR), name.Length);
+    EXPECT_EQ((expectedName.size() + 1) * sizeof(WCHAR), name.MaximumLength);
+    EXPECT_EQ(expectedName, std::wstring_view(name.Buffer, expectedName.size()));
+    EXPECT_EQ(L'\0', name.Buffer[expectedName.size()]);
+  }
+
+  {
     ULONG requiredLength;
     NTSTATUS res;
     char buffer[2048];

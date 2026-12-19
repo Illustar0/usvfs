@@ -327,40 +327,29 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryObject(
       const std::wstring buffer = objectNameOf(
           std::wstring_view(static_cast<LPCWSTR>(trackerInfo), trackerInfo.size()));
 
-      // the name is put in the buffer AFTER the struct, so the required size if
-      // sizeof(OBJECT_NAME_INFORMATION) + the number of bytes for the name + 2 bytes
-      // for a wide null character
       const auto requiredLength =
-          sizeof(OBJECT_NAME_INFORMATION) + buffer.size() * 2 + 2;
+          sizeof(OBJECT_NAME_INFORMATION) + (buffer.size() + 1) * sizeof(WCHAR);
+      if (ReturnLength) {
+        *ReturnLength = static_cast<ULONG>(requiredLength);
+      }
+
       if (ObjectInformationLength < requiredLength) {
-        // if the status was info length mismatch, we keep it, we are just going to
-        // update *ReturnLength
         if (res != STATUS_INFO_LENGTH_MISMATCH) {
           res = STATUS_BUFFER_OVERFLOW;
         }
-
-        if (ReturnLength) {
-          *ReturnLength = static_cast<ULONG>(requiredLength);
-        }
       } else {
-        // put the unicode buffer at the end of the object
-        const USHORT unicodeBufferLength = static_cast<USHORT>(std::min(
-            static_cast<unsigned long long>(std::numeric_limits<USHORT>::max()),
-            static_cast<unsigned long long>(ObjectInformationLength -
-                                            sizeof(OBJECT_NAME_INFORMATION))));
-        LPWSTR unicodeBuffer             = reinterpret_cast<LPWSTR>(
-            static_cast<LPSTR>(ObjectInformation) + sizeof(OBJECT_NAME_INFORMATION));
+        const auto capacity =
+            (ObjectInformationLength - sizeof(OBJECT_NAME_INFORMATION)) / sizeof(WCHAR);
+        auto* unicodeBuffer = reinterpret_cast<LPWSTR>(info + 1);
+        wmemcpy_s(unicodeBuffer, capacity, buffer.c_str(), buffer.size() + 1);
 
-        // copy the path into the buffer
-        wmemcpy_s(unicodeBuffer, unicodeBufferLength, buffer.data(), buffer.size());
-
-        // set the null character
-        unicodeBuffer[buffer.size()] = L'\0';
-
-        // update the actual unicode string
-        info->Name.Buffer        = unicodeBuffer;
-        info->Name.Length        = static_cast<USHORT>(buffer.size() * 2);
-        info->Name.MaximumLength = unicodeBufferLength;
+        constexpr size_t kMaxUnicodeChars =
+            std::numeric_limits<USHORT>::max() / sizeof(WCHAR);
+        info->Name.Buffer = unicodeBuffer;
+        info->Name.Length = static_cast<USHORT>(
+            std::min(buffer.size(), kMaxUnicodeChars) * sizeof(WCHAR));
+        info->Name.MaximumLength = static_cast<USHORT>(
+            std::min(buffer.size() + 1, kMaxUnicodeChars) * sizeof(WCHAR));
 
         res = STATUS_SUCCESS;
       }
