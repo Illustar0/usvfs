@@ -3,7 +3,13 @@
 #include "dos_path.h"
 #include "hookcallcontext.h"
 #include "hookcontext.h"
+#include "ntdll_declarations.h"
 #include "stringcast.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <string_view>
+#include <unordered_map>
 
 namespace usvfs
 {
@@ -132,8 +138,42 @@ public:
   }
 
 private:
+  static WCHAR fold(WCHAR codeUnit) noexcept
+  {
+    if (codeUnit >= 0x80) {
+      return RtlUpcaseUnicodeChar(codeUnit);
+    }
+    return codeUnit >= L'a' && codeUnit <= L'z'
+               ? static_cast<WCHAR>(codeUnit - (L'a' - L'A'))
+               : codeUnit;
+  }
+
+  struct FoldedHash
+  {
+    using is_transparent = void;
+
+    size_t operator()(std::wstring_view path) const noexcept
+    {
+      std::uint64_t hash = 0xcbf29ce484222325;
+      for (const WCHAR codeUnit : path) {
+        hash = (hash ^ fold(codeUnit)) * 0x100000001b3;
+      }
+      return static_cast<size_t>(hash);
+    }
+  };
+
+  struct FoldedEqual
+  {
+    using is_transparent = void;
+
+    bool operator()(std::wstring_view lhs, std::wstring_view rhs) const noexcept
+    {
+      return std::ranges::equal(lhs, rhs, {}, fold, fold);
+    }
+  };
+
   mutable std::shared_mutex m_mutex;
-  std::unordered_map<std::wstring, std::wstring> m_map;
+  std::unordered_map<std::wstring, std::wstring, FoldedHash, FoldedEqual> m_map;
 };
 
 extern MapTracker k32DeleteTracker;

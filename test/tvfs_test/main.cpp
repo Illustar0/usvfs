@@ -31,6 +31,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <iostream>
 #include <thread>
 
+#include <exceptionex.h>
 #include <inject.h>
 #include <stringutils.h>
 #include <windows_sane.h>
@@ -939,6 +940,57 @@ TEST_F(USVFSLongPathTest, DeleteFileHookFollowsLongReroute)
       << "last error=" << ::GetLastError();
   EXPECT_EQ(INVALID_FILE_ATTRIBUTES,
             ::GetFileAttributesW(extendedLengthPath(longFile()).c_str()));
+}
+
+TEST_F(USVFSTestAuto, DeletedMappingFoldsCasePerUtf16CodeUnit)
+{
+  usvfsInitLogging();
+  const auto root = test::path_of_test_temp(L"deleted_mapping_" +
+                                            std::to_wstring(::GetCurrentProcessId()));
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+  ON_BLOCK_EXIT([&] {
+    removeTree(root.wstring());
+  });
+
+  const auto original         = root / L"ärger_\U00010428.ini";
+  const auto alias            = root / L"ÄRGER_\U00010428.INI";
+  const auto otherDeseretCase = root / L"ärger_\U00010400.ini";
+  const auto source           = root / L"source.ini";
+  const auto target           = root / L"target.ini";
+  writeFile(source.wstring(), "replacement");
+  writeFile(target.wstring(), "original");
+  ASSERT_TRUE(usvfsVirtualLinkFile(target.c_str(), original.c_str(), 0));
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(original.c_str())) << ::GetLastError();
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(target.c_str()));
+
+  ASSERT_TRUE(usvfs::hook_CopyFileExW(source.c_str(), otherDeseretCase.c_str(), nullptr,
+                                      nullptr, nullptr, 0));
+  EXPECT_NE(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(otherDeseretCase.c_str()));
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(target.c_str()));
+
+  ASSERT_TRUE(usvfs::hook_CopyFileExW(source.c_str(), alias.c_str(), nullptr, nullptr,
+                                      nullptr, 0));
+  EXPECT_NE(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(target.c_str()));
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(alias.c_str()));
+}
+
+TEST_F(USVFSLongPathTest, LastFileDeletionRemovesFakeDirectoryAcrossCaseChanges)
+{
+  tree().addDirectory(dataDir(), usvfs::RedirectionDataLocal(toUtf8(m_root) + "\\"),
+                      usvfs::shared::FLAG_CREATETARGET);
+  const auto source    = extendedLengthPath(longFile());
+  const auto first     = dataDir() + L"\\generated\\first.ini";
+  const auto second    = dataDir() + L"\\GENERATED\\second.ini";
+  const auto directory = m_root + L"\\generated";
+  for (const auto& file : {first, second}) {
+    ASSERT_TRUE(usvfs::hook_CopyFileExW(source.c_str(), file.c_str(), nullptr, nullptr,
+                                        nullptr, 0));
+  }
+
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(first.c_str()));
+  EXPECT_NE(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(directory.c_str()));
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(second.c_str()));
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(directory.c_str()));
 }
 
 TEST_F(USVFSLongPathTest, CreateDirectoryHookCreatesInLongCreateTarget)
