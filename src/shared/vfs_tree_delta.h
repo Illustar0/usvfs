@@ -1,0 +1,115 @@
+#pragma once
+
+#include "vfs_tree_base.h"
+
+#include <atomic>
+#include <memory>
+#include <vector>
+
+namespace usvfs::shared
+{
+
+struct alignas(64) DeltaLogHeader
+{
+  uint32_t magic   = 0x31445655;
+  uint32_t version = 1;
+  uint64_t capacityBytes;
+  uint32_t baseGeneration;
+  std::atomic<uint32_t> nextChunkId{0};
+  std::atomic<uint64_t> committedBytes{0};
+  std::atomic<uint64_t> committedSeq{0};
+  uint8_t reserved[24]{};
+};
+
+static_assert(sizeof(DeltaLogHeader) == 64 && alignof(DeltaLogHeader) == 64);
+static_assert(offsetof(DeltaLogHeader, committedBytes) == 24);
+static_assert(offsetof(DeltaLogHeader, committedSeq) == 32);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+enum class DeltaOp : uint8_t
+{
+  UpsertFile      = 1,
+  UpsertDirectory = 2,
+  RemoveMapping   = 3,
+  DeleteTombstone = 4,
+  ClearAll        = 5,
+  UpsertInverse   = 6
+};
+
+// Two counted UTF-16 strings follow without terminators. Only the next record
+// needs padding, so even odd-length paths keep the target WCHAR-aligned.
+struct alignas(4) DeltaRecordHeader
+{
+  DeltaOp op;
+  VfsNodeFlags flags;
+  uint8_t overwrite;
+  uint8_t reserved;
+  uint16_t pathCharLen;
+  uint16_t targetCharLen;
+};
+static_assert(sizeof(DeltaRecordHeader) == 8 && alignof(DeltaRecordHeader) == 4);
+
+class DeltaShm
+{
+public:
+  // Capacity includes the header. Named chunks are prefix_0, prefix_1, ... .
+  // Keep a mapping of each published chunk alive until all consumers are done.
+  static std::optional<DeltaShm> create(const wchar_t* prefix, uint32_t baseGeneration,
+                                        uint64_t capacityBytes = 8 * 1024 * 1024);
+  static std::optional<DeltaShm> openReadOnly(const wchar_t* prefix,
+                                              uint32_t expectedGeneration = 0);
+  static std::optional<DeltaShm> openReadWrite(const wchar_t* prefix,
+                                               uint32_t expectedGeneration = 0);
+
+  // Success means the operation was logged. Replay evaluates its condition against
+  // the effective mapping at that position in the log.
+  bool append(DeltaOp op, std::wstring_view path = {}, std::wstring_view target = {},
+              VfsNodeFlags flags = 0, bool overwrite = true);
+  uint64_t committedSeq() const noexcept;
+
+private:
+  friend class MaterializedDelta;
+  struct State;
+  explicit DeltaShm(std::shared_ptr<State> state) : m_state(std::move(state)) {}
+  static std::optional<DeltaShm> open(const wchar_t* prefix, uint32_t generation,
+                                      bool writable);
+  std::shared_ptr<State> m_state;
+};
+
+// Owned strings remain valid after another thread replays an overwrite or ClearAll.
+struct DecodedChildEntry
+{
+  std::wstring name;
+  std::wstring target;
+  VfsNodeFlags flags;
+};
+
+// One cursor per materialization. Supply the same immutable base generation to
+// replay and queries. Only the process-local overlay needs a reader/writer lock.
+class MaterializedDelta
+{
+public:
+  explicit MaterializedDelta(const DeltaShm& log);
+  ~MaterializedDelta();
+  bool replay(const BaseSnapshotView* base = nullptr);
+  uint64_t localSeq() const noexcept;
+
+  std::optional<DecodedChildEntry>
+  findNode(std::wstring_view virtualPath, const BaseSnapshotView* base = nullptr) const;
+  std::optional<std::wstring>
+  resolveCreateTarget(std::wstring_view virtualPath,
+                      const BaseSnapshotView* base = nullptr) const;
+  std::optional<std::vector<DecodedChildEntry>>
+  listDirectoryChildren(std::wstring_view dirPath,
+                        const BaseSnapshotView* base = nullptr) const;
+  std::optional<std::wstring> findTombstone(std::wstring_view virtualPath) const;
+  std::optional<std::wstring> findInverse(std::wstring_view physicalSource,
+                                          const BaseSnapshotView* base = nullptr) const;
+
+private:
+  struct State;
+  std::unique_ptr<State> m_state;
+};
+
+}  // namespace usvfs::shared
