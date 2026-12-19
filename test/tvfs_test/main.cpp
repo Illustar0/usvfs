@@ -1341,6 +1341,56 @@ TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
   EXPECT_FALSE(module->isDirectory());
 }
 
+TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedFile)
+{
+  const auto source =
+      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\data)");
+  ASSERT_TRUE(std::filesystem::is_regular_file(source / L"docs" / L"doc.skip"));
+  usvfsAddSkipFileSuffix(L".skip");
+  ON_BLOCK_EXIT([] {
+    usvfsClearSkipFileSuffixes();
+  });
+
+  EXPECT_FALSE(
+      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_data)",
+                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
+}
+
+TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedDirectory)
+{
+  const auto source =
+      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\mods)");
+  ASSERT_TRUE(std::filesystem::is_directory(source / L"mod1" / L"docs"));
+  usvfsAddSkipDirectory(L"docs");
+  ON_BLOCK_EXIT([] {
+    usvfsClearSkipDirectories();
+  });
+
+  EXPECT_FALSE(
+      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_mods)",
+                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
+}
+
+TEST_F(USVFSTestAuto, RecursiveLinkPreservesNestedDirectoryConflict)
+{
+  const auto root = test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest)");
+  const auto source      = root / L"source" / L"data";
+  const auto destination = root / L"expected" / L"data";
+  ASSERT_TRUE(std::filesystem::is_directory(source / L"docs"));
+  ASSERT_TRUE(std::filesystem::is_directory(destination / L"docs"));
+
+  // The verbatim path keeps the final dot for the top-level existence check.
+  // The normalized tree key then makes the recursive call see the real docs directory.
+  const auto verbatim = extendedLengthPath((destination / L".").wstring());
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(verbatim.c_str()));
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL linked = usvfsVirtualLinkDirectoryStatic(
+      source.c_str(), verbatim.c_str(), LINKFLAG_RECURSIVE | LINKFLAG_FAILIFEXISTS);
+  const DWORD error = ::GetLastError();
+  EXPECT_FALSE(linked);
+  EXPECT_EQ(ERROR_FILE_EXISTS, error);
+}
+
 TEST_F(USVFSTestAuto, FileLinkedThroughShortNamePathIsFoundThroughBothForms)
 {
   const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);

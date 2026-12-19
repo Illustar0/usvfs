@@ -809,9 +809,11 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
               continue;
             }
 
-            usvfsVirtualLinkDirectoryStatic((sourceW + file.fileName).c_str(),
-                                            (destinationW + file.fileName).c_str(),
-                                            flags);
+            if (!usvfsVirtualLinkDirectoryStatic((sourceW + file.fileName).c_str(),
+                                                 (destinationW + file.fileName).c_str(),
+                                                 flags)) {
+              return FALSE;
+            }
           }
         } else {
           const auto nameU8 =
