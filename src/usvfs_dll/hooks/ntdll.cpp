@@ -245,11 +245,16 @@ static std::optional<std::wstring> existingObjectNameOf(std::wstring_view path)
                    FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT) < 0) {
     return std::nullopt;
   }
+  struct NtCloseDeleter
+  {
+    void operator()(HANDLE file) const noexcept { ::NtClose(file); }
+  };
+  const std::unique_ptr<void, NtCloseDeleter> probe(handle);
   std::vector<char> buffer(sizeof(OBJECT_NAME_INFORMATION) +
                            std::numeric_limits<USHORT>::max() + 1);
-  const NTSTATUS queried = ::NtQueryObject(handle, ObjectNameInformation, buffer.data(),
-                                           static_cast<ULONG>(buffer.size()), nullptr);
-  ::NtClose(handle);
+  const NTSTATUS queried =
+      ::NtQueryObject(probe.get(), ObjectNameInformation, buffer.data(),
+                      static_cast<ULONG>(buffer.size()), nullptr);
   if (queried < 0) {
     return std::nullopt;
   }
