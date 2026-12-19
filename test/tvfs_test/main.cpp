@@ -937,6 +937,29 @@ TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)
   EXPECT_EQ(toUtf8(otherSource), replacement->data().linkTarget.c_str());
 }
 
+TEST_F(USVFSTestAuto, VirtualLinkFileExcludesTrailingDotsFromInverseTree)
+{
+  const auto params = defaultUsvfsParams();
+  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
+  const auto initialCount    = inverse->numNodesRecursive();
+  constexpr auto source      = LR"(\\?\C:\test.)";
+  constexpr auto destination = LR"(C:\usvfs_link.txt)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(source, destination, 0));
+
+  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
+  const auto file = forward->findNode(destination);
+  ASSERT_NE(nullptr, file.get());
+  EXPECT_EQ(toUtf8(source), file->data().linkTarget.c_str());
+  EXPECT_EQ(initialCount, inverse->numNodesRecursive());
+
+  constexpr auto executable = LR"(C:\app.ExE)";
+  constexpr auto library    = LR"(C:\plugin.DlL)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(executable, LR"(C:\linked.exe)", 0));
+  ASSERT_TRUE(usvfsVirtualLinkFile(library, LR"(C:\linked.dll)", 0));
+  EXPECT_NE(nullptr, inverse->findNode(executable).get());
+  EXPECT_NE(nullptr, inverse->findNode(library).get());
+}
+
 TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
 {
   const auto library =

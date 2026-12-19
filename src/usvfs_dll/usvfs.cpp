@@ -140,8 +140,8 @@ bool extensionMatchesCI(
 
 bool shouldAddToInverseTree(std::string_view name)
 {
-  static std::array<std::string_view, 3> extensionsLC{"exe", "dll"};
-  static std::array<std::string_view, 3> extensionsUC{"EXE", "DLL"};
+  static std::array<std::string_view, 2> extensionsLC{"exe", "dll"};
+  static std::array<std::string_view, 2> extensionsUC{"EXE", "DLL"};
 
   // must be changed if any extension longer than 3 letters is added
   constexpr std::size_t longestExtension = 3;
