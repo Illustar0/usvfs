@@ -26,6 +26,8 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "stringutils.h"
 #include "unicodestring.h"
 
+#include <cstddef>
+
 namespace winapi::ansi
 {
 
@@ -387,12 +389,18 @@ std::wstring getSectionName(PVOID addressIn, HANDLE process)
 std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern)
 {
   std::vector<FileResult> result;
+  if (directoryName == nullptr) {
+    return result;
+  }
 
   static const unsigned int BUFFER_SIZE = 1024;
 
   HANDLE hdl = CreateFileW(directoryName, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (hdl == INVALID_HANDLE_VALUE) {
+    return result;
+  }
 
   ON_BLOCK_EXIT([hdl]() {
     CloseHandle(hdl);
@@ -400,32 +408,47 @@ std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern)
 
   uint8_t buffer[BUFFER_SIZE];
 
-  NTSTATUS res = STATUS_SUCCESS;  // status success
-  while (res == STATUS_SUCCESS) {
-    IO_STATUS_BLOCK status;
-
-    res = NtQueryDirectoryFile(
+  constexpr size_t headerSize = offsetof(FILE_FULL_DIR_INFORMATION, FileName);
+  while (true) {
+    IO_STATUS_BLOCK status{};
+    const auto res = NtQueryDirectoryFile(
         hdl, nullptr, nullptr, nullptr, &status, buffer, BUFFER_SIZE,
         FileFullDirectoryInformation, FALSE,
         static_cast<PUNICODE_STRING>(usvfs::UnicodeString(pattern)), FALSE);
-    if (res == STATUS_SUCCESS) {
-      FILE_FULL_DIR_INFORMATION* info =
-          reinterpret_cast<FILE_FULL_DIR_INFORMATION*>(buffer);
-      void* endPos = buffer + status.Information;
-      while (info < endPos) {
-        FileResult file;
-        file.fileName =
-            std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t));
-        file.attributes = info->FileAttributes;
+    if (res != STATUS_SUCCESS) {
+      break;
+    }
 
-        result.push_back(file);
-        if (info->NextEntryOffset == 0) {
-          break;
-        } else {
-          info = reinterpret_cast<FILE_FULL_DIR_INFORMATION*>(
-              reinterpret_cast<uint8_t*>(info) + info->NextEntryOffset);
-        }
+    const size_t bytesReturned = status.Information;
+    if (bytesReturned == 0 || bytesReturned > sizeof(buffer)) {
+      break;
+    }
+
+    size_t offset = 0;
+    while (offset < bytesReturned) {
+      const size_t remaining = bytesReturned - offset;
+      if (remaining < headerSize) {
+        return result;
       }
+      const auto* info =
+          reinterpret_cast<const FILE_FULL_DIR_INFORMATION*>(buffer + offset);
+      if (info->FileNameLength > remaining - headerSize) {
+        return result;
+      }
+
+      FileResult file;
+      file.fileName =
+          std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t));
+      file.attributes = info->FileAttributes;
+      result.push_back(file);
+
+      if (info->NextEntryOffset == 0) {
+        break;
+      }
+      if (info->NextEntryOffset > remaining) {
+        return result;
+      }
+      offset += info->NextEntryOffset;
     }
   }
 
