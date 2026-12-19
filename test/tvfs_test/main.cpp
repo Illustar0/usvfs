@@ -27,6 +27,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include <barrier>
 #include <climits>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -281,6 +282,100 @@ TEST_F(USVFSTestWithReroute, NtCreateFilePreservesLastErrorOnDiskOpen)
             FILE_SHARE_READ, openDisposition,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
       });
+}
+
+static void expectNativeNtCreateFileResult(POBJECT_ATTRIBUTES attributes)
+{
+  const auto open = [attributes](NtCreateFile_type createFile, PHANDLE file) {
+    constexpr ULONG openDisposition = 1;
+    IO_STATUS_BLOCK status{};
+    return createFile(
+        file, FILE_GENERIC_READ, attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, openDisposition,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+  };
+
+  HANDLE native           = INVALID_HANDLE_VALUE;
+  const NTSTATUS expected = open(::NtCreateFile, &native);
+  if (expected >= 0) {
+    ASSERT_NE(nullptr, native);
+    ASSERT_NE(INVALID_HANDLE_VALUE, native);
+    EXPECT_EQ(STATUS_SUCCESS, ::NtClose(native));
+  }
+
+  HANDLE hooked         = INVALID_HANDLE_VALUE;
+  const NTSTATUS actual = open(usvfs::hook_NtCreateFile, &hooked);
+  EXPECT_EQ(expected, actual);
+  if (actual >= 0) {
+    ASSERT_NE(nullptr, hooked);
+    ASSERT_NE(INVALID_HANDLE_VALUE, hooked);
+    EXPECT_EQ(STATUS_SUCCESS, usvfs::hook_NtClose(hooked));
+  }
+}
+
+TEST_F(USVFSTest, NtCreateFileDelegatesNullObjectAttributes)
+{
+  expectNativeNtCreateFileResult(nullptr);
+}
+
+TEST_F(USVFSTest, NtCreateFileDelegatesNullObjectName)
+{
+  OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES)};
+  expectNativeNtCreateFileResult(&attributes);
+}
+
+TEST_F(USVFSTest, NtCreateFileDelegatesEmptyObjectName)
+{
+  UNICODE_STRING empty{};
+  OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), nullptr, &empty};
+  expectNativeNtCreateFileResult(&attributes);
+}
+
+TEST_F(USVFSTest, NtCreateFileReopensUntrackedHandleWithEmptyName)
+{
+  const HANDLE root = ::CreateFileW(
+      REAL_FILEW, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, root);
+  ON_BLOCK_EXIT([&] {
+    ::CloseHandle(root);
+  });
+  UNICODE_STRING empty{};
+  OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), root, &empty};
+  expectNativeNtCreateFileResult(&attributes);
+}
+
+static void checkEmptyNameLogging()
+{
+  WCHAR buffer[] = L"outside-name-length";
+  UNICODE_STRING empty{0, sizeof(buffer), buffer};
+  OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), nullptr, &empty};
+  expectNativeNtCreateFileResult(&attributes);
+
+  usvfsInitLogging();
+  expectNativeNtCreateFileResult(&attributes);
+
+  char message[1024];
+  bool loggedEmptyName = false;
+  while (usvfsGetLogMessages(message, sizeof(message), false)) {
+    const std::string_view line(message);
+    EXPECT_EQ(std::string_view::npos, line.find("outside-name-length"));
+    if (line.find("failed to set from handle: <empty>") != std::string_view::npos) {
+      loggedEmptyName = true;
+    }
+  }
+  EXPECT_TRUE(loggedEmptyName);
+}
+
+TEST(NtCreateFileDeathTest, NtCreateFileDelegatesEmptyNameBeforeAndAfterLoggingInit)
+{
+  // Only a fresh process has the DLL's original loggers before usvfsInitLogging.
+  EXPECT_EXIT(
+      {
+        checkEmptyNameLogging();
+        std::exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
 }
 
 TEST_F(USVFSTestWithReroute, NtOpenFileRedirectsAbsolutePathWithoutRoot)

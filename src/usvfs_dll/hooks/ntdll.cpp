@@ -627,7 +627,7 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   NTSTATUS res = STATUS_NO_SUCH_FILE;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
-  if (!callContext.active()) {
+  if (!callContext.active() || ObjectAttributes == nullptr) {
     return ::NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                           AllocationSize, FileAttributes, ShareAccess,
                           CreateDisposition, CreateOptions, EaBuffer, EaLength);
@@ -637,9 +637,13 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   LPCWSTR inPathW      = static_cast<LPCWSTR>(inPath);
 
   if (inPath.size() == 0) {
-    spdlog::get("hooks")->info(
-        "failed to set from handle: {0}",
-        ush::string_cast<std::string>(ObjectAttributes->ObjectName->Buffer));
+    if (const auto logger = spdlog::get("hooks")) {
+      const auto* name = ObjectAttributes->ObjectName;
+      const auto text  = !name || !name->Buffer ? "<null>"
+                         : name->Length == 0    ? "<empty>"
+                                                : ulog::to_string(name);
+      logger->info("failed to set from handle: {0}", text);
+    }
     return ::NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                           AllocationSize, FileAttributes, ShareAccess,
                           CreateDisposition, CreateOptions, EaBuffer, EaLength);
