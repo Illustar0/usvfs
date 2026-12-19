@@ -413,6 +413,61 @@ TEST_F(USVFSTest, OnlyLocalAdministrativeSharesUseTheDriveMapping)
   }
 }
 
+static void expectWideAttributes(LPCWSTR path, LPCWSTR physical)
+{
+  SCOPED_TRACE(path);
+  WIN32_FILE_ATTRIBUTE_DATA expected{};
+  ASSERT_TRUE(::GetFileAttributesExW(physical, GetFileExInfoStandard, &expected));
+  EXPECT_EQ(expected.dwFileAttributes, usvfs::hook_GetFileAttributesW(path));
+
+  WIN32_FILE_ATTRIBUTE_DATA actual{};
+  ASSERT_TRUE(usvfs::hook_GetFileAttributesExW(path, GetFileExInfoStandard, &actual))
+      << ::GetLastError();
+  EXPECT_EQ(expected.dwFileAttributes, actual.dwFileAttributes);
+  EXPECT_EQ(expected.nFileSizeHigh, actual.nFileSizeHigh);
+  EXPECT_EQ(expected.nFileSizeLow, actual.nFileSizeLow);
+}
+
+static void expectWideAttributeError(LPCWSTR path, DWORD expected)
+{
+  SCOPED_TRACE(path);
+  ::SetLastError(ERROR_SUCCESS);
+  const DWORD attributes = usvfs::hook_GetFileAttributesW(path);
+  const DWORD error      = ::GetLastError();
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, attributes);
+  EXPECT_EQ(expected, error);
+
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL success =
+      usvfs::hook_GetFileAttributesExW(path, GetFileExInfoStandard, &data);
+  const DWORD extendedError = ::GetLastError();
+  EXPECT_FALSE(success);
+  EXPECT_EQ(expected, extendedError);
+}
+
+TEST(CurrentDirectoryTest, WideAttributesUseTrackedDirectoryForPhysicalAndVirtualFiles)
+{
+  usvfsInitLogging();
+  auto params = defaultUsvfsParams("usvfs_attribute_cwd");
+  std::unique_ptr<usvfs::HookContext> context(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_NE(nullptr, context);
+  const std::filesystem::path executable(winapi::wide::getModuleFileName(nullptr));
+  const auto tracked         = executable.parent_path();
+  constexpr auto virtualName = L"usvfs_attribute_virtual.ini";
+  ASSERT_TRUE(context->vfs().addFile((tracked / virtualName).native(), REAL_FILEW));
+  RestoreCurrentDirectory restore;
+  ASSERT_TRUE(usvfs::hook_SetCurrentDirectoryW(tracked.c_str()));
+  // Change only the process directory. Both relative names must still use tracked.
+  ASSERT_TRUE(::SetCurrentDirectoryW(tracked.parent_path().c_str()));
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES,
+            ::GetFileAttributesW(executable.filename().c_str()));
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(virtualName));
+  expectWideAttributes(executable.filename().c_str(), executable.c_str());
+  expectWideAttributes(virtualName, REAL_FILEW);
+}
+
 TEST(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
 {
   usvfsInitLogging();
@@ -958,6 +1013,43 @@ protected:
 private:
   std::unique_ptr<usvfs::HookContext> m_context;
 };
+
+TEST_F(USVFSLongPathTest, WideAttributesPreserveVerbatimTrailingDots)
+{
+  const auto physical = dataDir() + L"\\physical.";
+  const auto mapped   = dataDir() + L"\\virtual.";
+  ASSERT_NO_FATAL_FAILURE(writeFile(physical, "physical"));
+  ASSERT_TRUE(vfs().addFile(mapped, longFile()));
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(physical.c_str()));
+  const auto verbatim = extendedLengthPath(physical);
+  expectWideAttributes(verbatim.c_str(), verbatim.c_str());
+  expectWideAttributes(extendedLengthPath(mapped).c_str(),
+                       extendedLengthPath(longFile()).c_str());
+  expectWideAttributeError(mapped.c_str(), ERROR_FILE_NOT_FOUND);
+}
+
+TEST_F(USVFSLongPathTest, WideAttributesKeepDeletedMappingOverPhysicalNamesake)
+{
+  const auto path = dataDir() + L"\\deleted.ini";
+  ASSERT_NO_FATAL_FAILURE(writeFile(path, "physical"));
+  ASSERT_TRUE(vfs().addFile(path, longFile()));
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(path.c_str()));
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(path.c_str()));
+  expectWideAttributeError(path.c_str(), ERROR_FILE_NOT_FOUND);
+}
+
+TEST_F(USVFSLongPathTest, WideAttributesDistinguishVirtualParentFromMissingParent)
+{
+  const auto parent      = m_root + L"\\virtual_parent";
+  const auto missing     = parent + L"\\missing.ini";
+  const DWORD attributes = ::GetFileAttributesW(missing.c_str());
+  const DWORD error      = ::GetLastError();
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, attributes);
+  ASSERT_EQ(ERROR_PATH_NOT_FOUND, error);
+  expectWideAttributeError(missing.c_str(), ERROR_PATH_NOT_FOUND);
+  ASSERT_TRUE(vfs().addDirectory(parent, dataDir()));
+  expectWideAttributeError(missing.c_str(), ERROR_FILE_NOT_FOUND);
+}
 
 TEST_F(USVFSLongPathTest, GetFileAttributesHookTakesExtendedLengthPath)
 {

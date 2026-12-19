@@ -402,10 +402,9 @@ BOOL WINAPI usvfs::hook_GetFileAttributesExW(LPCWSTR lpFileName,
 
   // the path resolved with the current directory the hooks track, which the process's
   // own one may differ from
-  const auto filePath         = RerouteW::resolvePath(lpFileName);
-  const std::wstring fileName = filePath ? filePath->win32Path() : lpFileName;
-
-  RerouteW reroute = RerouteW::create(READ_CONTEXT(), callContext, fileName.c_str());
+  const auto filePath = RerouteW::resolvePath(lpFileName);
+  const auto reroute =
+      RerouteW::createFromResolved(READ_CONTEXT(), callContext, lpFileName, filePath);
 
   PRE_REALCALL
   res = ::GetFileAttributesExW(reroute.fileName(), fInfoLevelId, lpFileInformation);
@@ -501,10 +500,9 @@ DWORD WINAPI usvfs::hook_GetFileAttributesW(LPCWSTR lpFileName)
 
   // the path resolved with the current directory the hooks track, which the process's
   // own one may differ from
-  const auto filePath         = RerouteW::resolvePath(lpFileName);
-  const std::wstring fileName = filePath ? filePath->win32Path() : lpFileName;
-
-  RerouteW reroute = RerouteW::create(READ_CONTEXT(), callContext, fileName.c_str());
+  const auto filePath = RerouteW::resolvePath(lpFileName);
+  const auto reroute =
+      RerouteW::createFromResolved(READ_CONTEXT(), callContext, lpFileName, filePath);
 
   if (reroute.wasRerouted())
     PRE_REALCALL

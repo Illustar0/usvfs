@@ -201,8 +201,8 @@ public:
   RerouteW(const RerouteW& reference)  = delete;
   RerouteW& operator=(const RerouteW&) = delete;
 
-  // The path to give the file functions, null for a null path: the rerouted path in the
-  // form they take at any length, or the caller's path as it is.
+  // The rerouted target, or the resolved Win32 path for createFromResolved().
+  // Other callers keep their original input, including a null path.
   LPCWSTR fileName() const { return m_HasFileName ? m_Buffer.c_str() : nullptr; }
 
   // The path of fileName() as a DOS path, for what is not a file function: the caller
@@ -425,25 +425,28 @@ public:
     if (!interestingPath(inPath) || !callContext.active()) {
       return result;
     }
-    const auto path = resolvePath(inPath);
-    if (!path) {
-      return result;
+    if (const auto path = resolvePath(inPath)) {
+      result.applyMapping(context->vfs(), *path, inverse);
     }
-    result.m_RealPath = treeKeyOf(*path);
+    return result;
+  }
 
-    const auto& vfs = context->vfs();
-    if (const auto deleted = vfs.findTombstone(
-            result.m_RealPath, shared::VfsNamespace::TombstoneUse::Recreate)) {
-      result.rerouteTo(*deleted);
-      result.m_NewReroute = result.wasRerouted();
-    } else if (inverse) {
-      if (const auto target = vfs.findInverse(result.m_RealPath)) {
-        result.rerouteTo(*target);
-      }
-    } else if (const auto node = vfs.findNode(result.m_RealPath);
-               node && !(node->flags & shared::VFS_FLAG_DUMMY) &&
-               !node->target.empty()) {
-      result.rerouteTo(node->target);
+  static RerouteW createFromResolved(const HookContext::ConstPtr& context,
+                                     const HookCallContext& callContext,
+                                     const wchar_t* inPath,
+                                     const std::optional<shared::DosPath>& resolvedPath,
+                                     bool inverse = false)
+  {
+    if (!interestingPath(inPath) || !callContext.active() || !resolvedPath) {
+      return RerouteW(inPath);
+    }
+    RerouteW result;
+    result.applyMapping(context->vfs(), *resolvedPath, inverse);
+    if (!result.wasRerouted()) {
+      // The tracked working directory may differ from the process's. Preserve
+      // verbatim names that Win32 would otherwise normalize a second time.
+      result.m_Buffer      = resolvedPath->win32Path();
+      result.m_HasFileName = true;
     }
     return result;
   }
@@ -546,6 +549,25 @@ private:
       return shared::DosPath::fromFullPath(drivePath).value_or(path);
     }
     return path;
+  }
+
+  void applyMapping(const shared::VfsNamespace& vfs, const shared::DosPath& path,
+                    bool inverse)
+  {
+    m_RealPath = treeKeyOf(path);
+    if (const auto deleted = vfs.findTombstone(
+            m_RealPath, shared::VfsNamespace::TombstoneUse::Recreate)) {
+      rerouteTo(*deleted);
+      m_NewReroute = wasRerouted();
+    } else if (inverse) {
+      if (const auto target = vfs.findInverse(m_RealPath)) {
+        rerouteTo(*target);
+      }
+    } else if (const auto node = vfs.findNode(m_RealPath);
+               node && !(node->flags & shared::VFS_FLAG_DUMMY) &&
+               !node->target.empty()) {
+      rerouteTo(node->target);
+    }
   }
 
   // reroutes to `target`, a path usvfs holds itself
