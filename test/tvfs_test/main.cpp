@@ -1193,6 +1193,82 @@ TEST_F(USVFSLongPathTest, GetFileAttributesExHookFollowsLongReroute)
             data.dwFileAttributes);
 }
 
+TEST_F(USVFSLongPathTest, NtHooksPreserveRootRelativeObjectAttributes)
+{
+  const auto physical                 = dataDir() + L"\\physical.ini";
+  const auto mapped                   = dataDir() + L"\\virtual.ini";
+  constexpr std::string_view contents = "native";
+  ASSERT_NO_FATAL_FAILURE(writeFile(physical, contents));
+  ASSERT_TRUE(vfs().addFile(mapped, physical));
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(mapped.c_str()));
+
+  constexpr ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const HANDLE root =
+      hooked_NtOpenFile(dataDir().c_str(), FILE_GENERIC_READ, share,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_NE(INVALID_HANDLE_VALUE, root);
+  ON_BLOCK_EXIT([&] {
+    usvfs::hook_NtClose(root);
+  });
+
+  const DWORD expected = ::GetFileAttributesW(physical.c_str());
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, expected);
+  for (const auto relative : {L"PHYSICAL.INI", L"VIRTUAL.INI"}) {
+    SCOPED_TRACE(relative);
+    usvfs::UnicodeString name(relative);
+    const auto objectName   = static_cast<PUNICODE_STRING>(name);
+    constexpr ULONG inherit = 0x02;  // OBJ_INHERIT
+    constexpr ULONG flags   = OBJ_CASE_INSENSITIVE | inherit;
+    OBJECT_ATTRIBUTES attributes{sizeof(attributes), root, objectName, flags};
+
+    const auto checkOpen = [&](auto open) {
+      HANDLE file = INVALID_HANDLE_VALUE;
+      IO_STATUS_BLOCK status{};
+      ASSERT_EQ(STATUS_SUCCESS, open(&file, &status));
+      ON_BLOCK_EXIT([&] {
+        usvfs::hook_NtClose(file);
+      });
+      DWORD handleFlags = 0;
+      ASSERT_TRUE(::GetHandleInformation(file, &handleFlags));
+      EXPECT_NE(0u, handleFlags & HANDLE_FLAG_INHERIT);
+      EXPECT_EQ(contents.size(), ::GetFileSize(file, nullptr));
+    };
+    constexpr ULONG options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+    checkOpen([&](PHANDLE file, PIO_STATUS_BLOCK status) {
+      return usvfs::hook_NtOpenFile(file, FILE_GENERIC_READ, &attributes, status, share,
+                                    options);
+    });
+    checkOpen([&](PHANDLE file, PIO_STATUS_BLOCK status) {
+      constexpr ULONG openDisposition = 1;
+      return usvfs::hook_NtCreateFile(file, FILE_GENERIC_READ, &attributes, status,
+                                      nullptr, FILE_ATTRIBUTE_NORMAL, share,
+                                      openDisposition, options, nullptr, 0);
+    });
+
+    FILE_BASIC_INFORMATION basic{};
+    ASSERT_EQ(STATUS_SUCCESS, usvfs::hook_NtQueryAttributesFile(&attributes, &basic));
+    EXPECT_EQ(expected, basic.FileAttributes);
+    FILE_NETWORK_OPEN_INFORMATION full{};
+    ASSERT_EQ(STATUS_SUCCESS,
+              usvfs::hook_NtQueryFullAttributesFile(&attributes, &full));
+    EXPECT_EQ(expected, full.FileAttributes);
+    EXPECT_EQ(static_cast<LONGLONG>(contents.size()), full.EndOfFile.QuadPart);
+
+    constexpr auto fileStatInformation = static_cast<FILE_INFORMATION_CLASS>(68);
+    FILE_STAT_INFORMATION stat{};
+    IO_STATUS_BLOCK status{};
+    ASSERT_EQ(STATUS_SUCCESS,
+              usvfs::hook_NtQueryInformationByName(&attributes, &status, &stat,
+                                                   sizeof(stat), fileStatInformation));
+    EXPECT_EQ(expected, stat.FileAttributes);
+    EXPECT_EQ(full.EndOfFile.QuadPart, stat.EndOfFile.QuadPart);
+    EXPECT_EQ(root, attributes.RootDirectory);
+    EXPECT_EQ(objectName, attributes.ObjectName);
+    EXPECT_EQ(flags, attributes.Attributes);
+    EXPECT_STREQ(relative, objectName->Buffer);
+  }
+}
+
 TEST_F(USVFSLongPathTest, NtCreateFileHookOpensLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";

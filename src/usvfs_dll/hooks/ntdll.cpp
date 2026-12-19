@@ -30,9 +30,6 @@ using usvfs::UnicodeString;
 #define FILE_OVERWRITE_IF 0x00000005
 #define FILE_MAXIMUM_DISPOSITION 0x00000005
 
-template <typename T>
-using unique_ptr_deleter = std::unique_ptr<T, void (*)(T*)>;
-
 class RedirectionInfo
 {
 public:
@@ -458,24 +455,33 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationFile(
   return res;
 }
 
-unique_ptr_deleter<OBJECT_ATTRIBUTES>
-makeObjectAttributes(RedirectionInfo& redirInfo, POBJECT_ATTRIBUTES attributeTemplate)
+class AdjustedObjectAttributes
 {
-  if (redirInfo.redirected) {
-    unique_ptr_deleter<OBJECT_ATTRIBUTES> result(new OBJECT_ATTRIBUTES,
-                                                 [](OBJECT_ATTRIBUTES* ptr) {
-                                                   delete ptr;
-                                                 });
-    memcpy(result.get(), attributeTemplate, sizeof(OBJECT_ATTRIBUTES));
-    result->RootDirectory = nullptr;
-    result->ObjectName    = static_cast<PUNICODE_STRING>(redirInfo.path);
-    return result;
-  } else {
-    // just reuse the template with a dummy deleter
-    return unique_ptr_deleter<OBJECT_ATTRIBUTES>(attributeTemplate,
-                                                 [](OBJECT_ATTRIBUTES*) {});
+public:
+  // ObjectName borrows redirInfo.path, so redirInfo must outlive this object.
+  AdjustedObjectAttributes(RedirectionInfo& redirInfo,
+                           POBJECT_ATTRIBUTES attributeTemplate) noexcept
+      : m_attributes(attributeTemplate)
+  {
+    if (redirInfo.redirected && attributeTemplate != nullptr) {
+      m_storage               = *attributeTemplate;
+      m_storage.RootDirectory = nullptr;
+      m_storage.ObjectName    = static_cast<PUNICODE_STRING>(redirInfo.path);
+      m_attributes            = &m_storage;
+    }
   }
-}
+
+  AdjustedObjectAttributes(const AdjustedObjectAttributes&)            = delete;
+  AdjustedObjectAttributes& operator=(const AdjustedObjectAttributes&) = delete;
+  AdjustedObjectAttributes(AdjustedObjectAttributes&&)                 = delete;
+  AdjustedObjectAttributes& operator=(AdjustedObjectAttributes&&)      = delete;
+
+  POBJECT_ATTRIBUTES get() const noexcept { return m_attributes; }
+
+private:
+  OBJECT_ATTRIBUTES m_storage{};
+  POBJECT_ATTRIBUTES m_attributes{nullptr};
+};
 
 DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
     POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
@@ -496,10 +502,10 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
       applyReroute(READ_CONTEXT(), callContext, CreateUnicodeString(ObjectAttributes));
 
   if (redir.redirected) {
-    auto newObjectAttributes = makeObjectAttributes(redir, ObjectAttributes);
+    const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
     PRE_REALCALL
-    res = ::NtQueryInformationByName(newObjectAttributes.get(), IoStatusBlock,
+    res = ::NtQueryInformationByName(adjustedAttributes.get(), IoStatusBlock,
                                      FileInformation, Length, FileInformationClass);
     POST_REALCALL
 
@@ -550,8 +556,7 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 
   try {
     RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, fullName);
-    unique_ptr_deleter<OBJECT_ATTRIBUTES> adjustedAttributes =
-        makeObjectAttributes(redir, ObjectAttributes);
+    const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
     PRE_REALCALL
     res = ::NtOpenFile(FileHandle, DesiredAccess, adjustedAttributes.get(),
@@ -704,8 +709,7 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 
     RedirectionInfo redir = applyReroute(rerouter, inPath);
 
-    unique_ptr_deleter<OBJECT_ATTRIBUTES> adjustedAttributes =
-        makeObjectAttributes(redir, ObjectAttributes);
+    const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
     PRE_REALCALL
     res = ::NtCreateFile(FileHandle, DesiredAccess, adjustedAttributes.get(),
@@ -796,8 +800,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryAttributesFile(
   UnicodeString inPath = CreateUnicodeString(ObjectAttributes);
 
   RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, inPath);
-  unique_ptr_deleter<OBJECT_ATTRIBUTES> adjustedAttributes =
-      makeObjectAttributes(redir, ObjectAttributes);
+  const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
   PRE_REALCALL
   res = ::NtQueryAttributesFile(adjustedAttributes.get(), FileInformation);
@@ -836,8 +839,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryFullAttributesFile(
   }
 
   RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, inPath);
-  unique_ptr_deleter<OBJECT_ATTRIBUTES> adjustedAttributes =
-      makeObjectAttributes(redir, ObjectAttributes);
+  const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
   PRE_REALCALL
   res = ::NtQueryFullAttributesFile(adjustedAttributes.get(), FileInformation);
