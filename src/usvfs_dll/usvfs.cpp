@@ -717,29 +717,25 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
       return (flags & LINKFLAG_FAILIFSKIPPED) ? FALSE : TRUE;
     }
 
-    auto res = context->redirectionTable().addFile(
-        bfs::path(destinationKey), usvfs::RedirectionDataLocal(sourceU8),
+    const auto file = context->redirectionTable().addFile(
+        bfs::path(destinationKey), usvfs::RedirectionDataLocal(sourceU8), 0,
         !(flags & LINKFLAG_FAILIFEXISTS));
+    if (!file) {
+      SetLastError(ERROR_FILE_EXISTS);
+      return FALSE;
+    }
 
     if (shouldAddToInverseTree(sourceU8)) {
       std::string destinationU8 =
           ush::string_cast<std::string>(destination, ush::CodePage::UTF8);
 
       context->inverseTable().addFile(bfs::path(treeKeyOfLinkPath(source)),
-                                      usvfs::RedirectionDataLocal(destinationU8), true);
+                                      usvfs::RedirectionDataLocal(destinationU8), 0,
+                                      true);
     }
 
     context->updateParameters();
-
-    if (res.get() == nullptr) {
-      // the tree structure currently doesn't provide useful error codes but
-      // this is currently the only reason
-      // we would return a nullptr.
-      SetLastError(ERROR_FILE_EXISTS);
-      return FALSE;
-    } else {
-      return TRUE;
-    }
+    return TRUE;
   } catch (const std::exception& e) {
     spdlog::get("usvfs")->error("failed to copy file {}", e.what());
     // TODO: no clue what's wrong
@@ -837,7 +833,7 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
           // source and constructing the full name using the parent directory
           context->redirectionTable().addFile(
               bfs::path(destinationKey) / nameU8,
-              usvfs::RedirectionDataLocal(sourceU8 + nameU8), true);
+              usvfs::RedirectionDataLocal(sourceU8 + nameU8), 0, true);
 
           if (shouldAddToInverseTree(nameU8)) {
             std::string destinationU8 =
@@ -845,7 +841,7 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
 
             context->inverseTable().addFile(
                 bfs::path(sourceKey) / nameU8,
-                usvfs::RedirectionDataLocal(destinationU8 + nameU8), true);
+                usvfs::RedirectionDataLocal(destinationU8 + nameU8), 0, true);
           }
         }
       }

@@ -904,6 +904,58 @@ TEST_F(USVFSTestAuto, CanCreateMultipleLinks)
                      FILE_ATTRIBUTE_DIRECTORY);
 }
 
+TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)
+{
+  constexpr auto destination = LR"(C:\usvfs_link.exe)";
+  constexpr auto otherSource = LR"(C:\Windows\System32\kernel32.dll)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(REAL_FILEW, destination, 0));
+
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL linked =
+      usvfsVirtualLinkFile(otherSource, destination, LINKFLAG_FAILIFEXISTS);
+  const DWORD error = ::GetLastError();
+  EXPECT_FALSE(linked);
+  EXPECT_EQ(ERROR_FILE_EXISTS, error);
+
+  const auto params = defaultUsvfsParams();
+  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
+  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
+  const auto file = forward->findNode(destination);
+  ASSERT_NE(nullptr, file.get());
+  EXPECT_FALSE(file->isDirectory());
+  EXPECT_STREQ(REAL_FILEA, file->data().linkTarget.c_str());
+  const auto module = inverse->findNode(REAL_FILEW);
+  ASSERT_NE(nullptr, module.get());
+  EXPECT_FALSE(module->isDirectory());
+  EXPECT_EQ(toUtf8(destination), module->data().linkTarget.c_str());
+  EXPECT_EQ(nullptr, inverse->findNode(otherSource).get());
+
+  EXPECT_TRUE(usvfsVirtualLinkFile(otherSource, destination, 0));
+  const auto replacement = forward->findNode(destination);
+  ASSERT_NE(nullptr, replacement.get());
+  EXPECT_FALSE(replacement->isDirectory());
+  EXPECT_EQ(toUtf8(otherSource), replacement->data().linkTarget.c_str());
+}
+
+TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
+{
+  const auto library =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"));
+  const std::filesystem::path destination = LR"(C:\usvfs_modules)";
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(library.parent_path().c_str(),
+                                              destination.c_str(), LINKFLAG_RECURSIVE));
+
+  const auto params = defaultUsvfsParams();
+  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
+  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
+  const auto file = forward->findNode((destination / library.filename()).c_str());
+  ASSERT_NE(nullptr, file.get());
+  EXPECT_FALSE(file->isDirectory());
+  const auto module = inverse->findNode(library.c_str());
+  ASSERT_NE(nullptr, module.get());
+  EXPECT_FALSE(module->isDirectory());
+}
+
 TEST_F(USVFSTestAuto, FileLinkedThroughShortNamePathIsFoundThroughBothForms)
 {
   const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);
