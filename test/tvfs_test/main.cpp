@@ -377,6 +377,12 @@ TEST_F(USVFSTest, FailedRerouteDoesNotReportSuccessOrOpenTheOriginalFile)
   HANDLE file             = nullptr;
   constexpr ULONG options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
   EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR,
+            usvfs::hook_NtOpenFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                                   FILE_SHARE_READ, options));
+  if (file)
+    usvfs::hook_NtClose(file);
+  file = nullptr;
+  EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR,
             usvfs::hook_NtCreateFile(&file, FILE_GENERIC_READ, &attributes, &status,
                                      nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 1,
                                      options, nullptr, 0));

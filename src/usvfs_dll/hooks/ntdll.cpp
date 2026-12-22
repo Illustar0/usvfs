@@ -576,28 +576,21 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     }
   }
 
-  try {
-    RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, fullName);
-    const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
+  RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, fullName);
+  const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
 
-    PRE_REALCALL
-    res = ::NtOpenFile(FileHandle, DesiredAccess, adjustedAttributes.get(),
-                       IoStatusBlock, ShareAccess, OpenOptions);
-    POST_REALCALL
+  PRE_REALCALL
+  res = ::NtOpenFile(FileHandle, DesiredAccess, adjustedAttributes.get(), IoStatusBlock,
+                     ShareAccess, OpenOptions);
+  POST_REALCALL
 
-    if (redir.redirected) {
-      LOG_CALL()
-          .addParam("source", ObjectAttributes)
-          .addParam("rerouted", adjustedAttributes.get())
-          .PARAM(*FileHandle)
-          .PARAM(OpenOptions)
-          .PARAMWRAP(res);
-    }
-  } catch (const std::exception&) {
-    PRE_REALCALL
-    res = ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
-                       ShareAccess, OpenOptions);
-    POST_REALCALL
+  if (redir.redirected) {
+    LOG_CALL()
+        .addParam("source", ObjectAttributes)
+        .addParam("rerouted", adjustedAttributes.get())
+        .PARAM(*FileHandle)
+        .PARAM(OpenOptions)
+        .PARAMWRAP(res);
   }
   HOOK_END
 
@@ -872,12 +865,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryFullAttributesFile(
     return ::NtQueryFullAttributesFile(ObjectAttributes, FileInformation);
   }
 
-  UnicodeString inPath;
-  try {
-    inPath = CreateUnicodeString(ObjectAttributes);
-  } catch (const std::exception&) {
-    return ::NtQueryFullAttributesFile(ObjectAttributes, FileInformation);
-  }
+  UnicodeString inPath = CreateUnicodeString(ObjectAttributes);
 
   RedirectionInfo redir = applyReroute(READ_CONTEXT(), callContext, inPath);
   const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
