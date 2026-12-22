@@ -341,6 +341,49 @@ TEST_F(USVFSTestWithReroute, NtOpenFileRedirectsAbsolutePathWithoutRoot)
   EXPECT_EQ(STATUS_SUCCESS, usvfs::hook_NtClose(file));
 }
 
+TEST_F(USVFSTest, FailedRerouteDoesNotReportSuccessOrOpenTheOriginalFile)
+{
+  auto params = defaultUsvfsParams();
+  std::unique_ptr<usvfs::HookContext> context(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  const auto publication = context->vfs().ensurePublished();
+  const auto name =
+      ush::string_cast<std::wstring>(publication.deltaShmPrefix, ush::CodePage::UTF8);
+  auto section = ush::Win32SharedMapping::openReadWrite(name.c_str());
+  ASSERT_TRUE(section);
+  ASSERT_TRUE(context->vfs().addFile(VIRTUAL_FILEW, REAL_FILEW));
+  section->writableBytes()[sizeof(ush::DeltaLogHeader)] = std::byte{0xff};
+
+  const std::filesystem::path path(winapi::wide::getModuleFileName(nullptr));
+  ASSERT_TRUE(std::filesystem::is_regular_file(path));
+  usvfs::UnicodeString fileName((L"\\??\\" + path.native()).c_str());
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                               static_cast<PUNICODE_STRING>(fileName),
+                               OBJ_CASE_INSENSITIVE};
+  FILE_BASIC_INFORMATION basic{};
+  FILE_NETWORK_OPEN_INFORMATION full{};
+  FILE_STAT_INFORMATION stat{};
+  IO_STATUS_BLOCK status{};
+  ::SetLastError(ERROR_MORE_DATA);
+  const auto query   = usvfs::hook_NtQueryAttributesFile(&attributes, &basic);
+  const auto ntError = ::GetLastError();
+  EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR, query);
+  EXPECT_EQ(ERROR_MORE_DATA, ntError);
+  EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR,
+            usvfs::hook_NtQueryFullAttributesFile(&attributes, &full));
+  EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR, usvfs::hook_NtQueryInformationByName(
+                                            &attributes, &status, &stat, sizeof(stat),
+                                            static_cast<FILE_INFORMATION_CLASS>(68)));
+  HANDLE file             = nullptr;
+  constexpr ULONG options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+  EXPECT_EQ(STATUS_UNEXPECTED_IO_ERROR,
+            usvfs::hook_NtCreateFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                                     nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 1,
+                                     options, nullptr, 0));
+  if (file)
+    usvfs::hook_NtClose(file);
+}
+
 TEST_F(USVFSTest, GetFileAttributesHookReportsCorrectErrorOnMissingFile)
 {
   ASSERT_NO_THROW({

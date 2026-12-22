@@ -189,7 +189,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFile(
   }
   return queryDirectory(query);
   HOOK_END
-  return STATUS_NO_MORE_FILES;
+  return STATUS_UNEXPECTED_IO_ERROR;
 }
 
 NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFileEx(
@@ -217,7 +217,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFileEx(
   }
   return queryDirectory(query);
   HOOK_END
-  return STATUS_NO_MORE_FILES;
+  return STATUS_UNEXPECTED_IO_ERROR;
 }
 
 // The name the system gives the file or directory at `path`, an NT path, when it
@@ -296,7 +296,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryObject(
     HANDLE Handle, OBJECT_INFORMATION_CLASS ObjectInformationClass,
     PVOID ObjectInformation, ULONG ObjectInformationLength, PULONG ReturnLength)
 {
-  NTSTATUS res = STATUS_SUCCESS;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
   if (!callContext.active()) {
@@ -385,7 +385,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationFile(
     HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
     ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)
 {
-  NTSTATUS res = STATUS_SUCCESS;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
   if (!callContext.active()) {
@@ -505,7 +505,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
     POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)
 {
-  NTSTATUS res = STATUS_SUCCESS;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
 
@@ -550,7 +550,7 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 {
   using namespace usvfs;
 
-  NTSTATUS res = STATUS_NO_SUCH_FILE;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
   if (!callContext.active() || ObjectAttributes == nullptr) {
@@ -651,7 +651,7 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 {
   using namespace usvfs;
 
-  NTSTATUS res = STATUS_NO_SUCH_FILE;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
   if (!callContext.active() || ObjectAttributes == nullptr) {
@@ -833,7 +833,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryAttributesFile(
 {
   PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
 
-  NTSTATUS res = STATUS_SUCCESS;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
   // Why is the usual if (!callContext.active()... check missing?
@@ -864,7 +864,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryFullAttributesFile(
 {
   PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
 
-  NTSTATUS res = STATUS_SUCCESS;
+  NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
 
