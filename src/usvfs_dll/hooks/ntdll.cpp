@@ -296,6 +296,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryObject(
     HANDLE Handle, OBJECT_INFORMATION_CLASS ObjectInformationClass,
     PVOID ObjectInformation, ULONG ObjectInformationLength, PULONG ReturnLength)
 {
+  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
   NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
@@ -385,6 +386,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationFile(
     HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
     ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)
 {
+  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
   NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
@@ -505,6 +507,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
     POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)
 {
+  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
   NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
