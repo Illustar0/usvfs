@@ -9,7 +9,6 @@ namespace usvfs::shared
 {
 namespace
 {
-
   size_t recordSize(const DeltaRecordHeader& record) noexcept
   {
     const size_t bytes =
@@ -94,6 +93,31 @@ namespace
       sizeof(DeltaRecordHeader) + 2 * UINT16_MAX * sizeof(wchar_t);
   static_assert(maxRecordBytes <= windowBytes - headerBytes);
 
+  struct Position
+  {
+    uint32_t end;
+    uint32_t sequence;
+
+    uint64_t packed() const noexcept { return (uint64_t{sequence} << 32) | end; }
+    static Position unpack(uint64_t value) noexcept
+    {
+      return {static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
+    }
+    bool valid(uint32_t capacity) const noexcept
+    {
+      return end >= headerBytes && end <= capacity && end % 4 == 0 &&
+             sequence <= (end - headerBytes) / sizeof(DeltaRecordHeader);
+    }
+  };
+
+  struct Padding
+  {
+    static constexpr uint32_t tag = 0x50445655;
+    uint32_t magic;
+    uint32_t remaining;
+  };
+  static_assert(sizeof(Padding) == sizeof(DeltaRecordHeader));
+
   struct UnmapView
   {
     void operator()(std::byte* address) const noexcept { ::UnmapViewOfFile(address); }
@@ -132,12 +156,6 @@ namespace
       start = offset;
       return true;
     }
-  };
-
-  struct Cursor
-  {
-    uint32_t id   = 0;
-    size_t offset = 0;
   };
 }  // namespace
 
@@ -192,122 +210,87 @@ struct DeltaShm::State
           std::construct_at(reinterpret_cast<DeltaLogHeader*>(root.view.get()));
       initial->baseGeneration = expectedGeneration;
       initial->capacityBytes  = createBytes;
+      initial->committedEnd.store(headerBytes, std::memory_order_release);
     }
-    const auto& info = header();
-    generation       = info.baseGeneration;
-    capacity         = info.capacityBytes;
+    const auto& info     = header();
+    const auto published = position();
+    generation           = info.baseGeneration;
+    capacity             = info.capacityBytes;
     return info.magic == 0x31445655 && info.windowSize == windowBytes &&
-           (!expectedGeneration || expectedGeneration == generation) && capacity &&
+           (!expectedGeneration || expectedGeneration == generation) &&
            capacity <= DeltaLogHeader::maxCapacity && capacity % windowBytes == 0 &&
-           committed(info).has_value();
+           published.valid(capacity);
   }
 
-  static std::optional<SpanReader> committed(const DeltaLogHeader& info)
+  Position position() const
   {
-    const auto used = info.committedBytes.load(std::memory_order_acquire);
-    if (used > windowBytes - headerBytes || used % alignof(DeltaRecordHeader))
-      return std::nullopt;
-    return SpanReader({reinterpret_cast<const std::byte*>(&info) + headerBytes,
-                       static_cast<size_t>(used)});
-  }
-
-  uint32_t tailId = 0;
-
-  DeltaLogHeader* chunk(Window& window, uint32_t id, bool write) const
-  {
-    if (!id)
-      return &header();
-    if (id >= capacity / windowBytes ||
-        !window.map(section, id * windowBytes, write ? FILE_MAP_WRITE : FILE_MAP_READ,
-                    false))
-      return nullptr;
-    auto* info = reinterpret_cast<DeltaLogHeader*>(window.view.get());
-    if (info->magic != header().magic || info->windowSize != windowBytes ||
-        info->baseGeneration != generation || info->capacityBytes != capacity)
-      return nullptr;
-    return info;
-  }
-
-  std::optional<Record> readNext(Window& reader, Cursor& cursor) const
-  {
-    for (;;) {
-      const auto* info = chunk(reader, cursor.id, false);
-      if (!info)
-        return std::nullopt;
-      auto bytes = committed(*info);
-      if (!bytes || cursor.offset > bytes->size())
-        return std::nullopt;
-      if (cursor.offset < bytes->size()) {
-        return decodeRecord(
-            *bytes->subspan(cursor.offset, bytes->size() - cursor.offset));
-      }
-      if (info->nextChunkId.load(std::memory_order_acquire) != cursor.id + 1)
-        return std::nullopt;
-      cursor = {cursor.id + 1};
-    }
+    const auto sequence = header().committedSeq.load(std::memory_order_acquire);
+    return {header().committedEnd.load(std::memory_order_acquire), sequence};
   }
 
   bool recover()
   {
-    uint64_t count = 0;
-    for (tailId = 0;; ++tailId) {
-      const auto* info = chunk(writer, tailId, true);
-      if (!info)
-        return false;
-      const auto bytes = committed(*info);
-      if (!bytes)
-        return false;
-      for (size_t offset = 0; offset < bytes->size();) {
-        const auto record =
-            decodeRecord(*bytes->subspan(offset, bytes->size() - offset));
-        if (!record)
-          return false;
-        offset += recordSize(record->header);
-        ++count;
-      }
-      const auto next = info->nextChunkId.load(std::memory_order_acquire);
-      if (!next)
-        break;
-      if (next != tailId + 1)
-        return false;
-    }
-    auto& sequence       = header().committedSeq;
-    const auto published = sequence.load(std::memory_order_acquire);
-    if (count < published || count - published > 1)
+    const auto limit = position();
+    if (limit.end < headerBytes || limit.end > capacity)
       return false;
-    sequence.store(count, std::memory_order_release);
+    Window scan;
+    Position cursor{headerBytes, 0};
+    while (cursor.end < limit.end) {
+      const auto record = readNext(scan, cursor, limit);
+      if (!record)
+        return false;
+      cursor.end += static_cast<uint32_t>(recordSize(record->header));
+      ++cursor.sequence;
+    }
+    if (cursor.sequence < limit.sequence || cursor.sequence - limit.sequence > 1)
+      return false;
+    header().committedSeq.store(cursor.sequence, std::memory_order_release);
     return true;
   }
 
-  DeltaLogHeader* reserve(size_t required)
+  std::byte* at(Window& window, uint32_t offset, bool write) const
   {
-    while (auto* tail = chunk(writer, tailId, true)) {
-      const auto next = tail->nextChunkId.load(std::memory_order_acquire);
-      if (next) {
-        if (next != tailId + 1)
-          return nullptr;
-        tailId = next;
-        continue;
-      }
-      auto bytes = committed(*tail);
-      if (!bytes)
-        return nullptr;
-      if (required <= windowBytes - headerBytes - bytes->size())
-        return tail;
-      if (tailId + 1 >= capacity / windowBytes)
-        return nullptr;
-      Window successor;
-      if (!successor.map(section, (tailId + 1) * windowBytes, FILE_MAP_WRITE, true))
-        return nullptr;
-      auto* info =
-          std::construct_at(reinterpret_cast<DeltaLogHeader*>(successor.view.get()));
-      info->capacityBytes  = capacity;
-      info->baseGeneration = generation;
-      tail->nextChunkId.store(++tailId, std::memory_order_release);
-      writer = std::move(successor);
-      return info;
+    if (offset >= capacity)
+      return nullptr;
+    if (offset < windowBytes)
+      return root.view.get() + offset;
+    const auto within = offset % windowBytes;
+    if (!window.map(section, offset - within, write ? FILE_MAP_WRITE : FILE_MAP_READ,
+                    write)) {
+      return nullptr;
     }
-    return nullptr;
+    return window.view.get() + within;
+  }
+
+  std::optional<Record> readNext(Window& window, Position& cursor, Position limit) const
+  {
+    const auto remaining = windowBytes - cursor.end % windowBytes;
+    const auto available = limit.end - cursor.end;
+    const auto* data     = at(window, cursor.end, false);
+    if (!data)
+      return std::nullopt;
+    const auto length = std::min(remaining, available);
+    if (length >= sizeof(Padding)) {
+      Padding padding;
+      std::memcpy(&padding, data, sizeof(padding));
+      if (padding.magic != Padding::tag) {
+        return decodeRecord(SpanReader({data, length}));
+      }
+      if (padding.remaining != remaining || remaining >= maxRecordBytes)
+        return std::nullopt;
+    }
+    // Only four trailing bytes can be skipped without an explicit padding header.
+    if (available <= remaining)
+      return std::nullopt;
+    cursor.end += remaining;
+    data = at(window, cursor.end, false);
+    if (!data)
+      return std::nullopt;
+    auto record =
+        decodeRecord(SpanReader({data, std::min(windowBytes, limit.end - cursor.end)}));
+    if (!record || recordSize(record->header) <= remaining)
+      return std::nullopt;
+    return record;
   }
 };
 
@@ -370,19 +353,27 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
     return false;
   }
   const WriterLock lock(m_state->mutex);
-  if (!lock.acquired() || (lock.result == WAIT_ABANDONED && !m_state->recover())) {
+  if (!lock.acquired() || (lock.result == WAIT_ABANDONED && !m_state->recover()))
     return false;
+  auto position = m_state->position();
+  if (!position.valid(m_state->capacity))
+    return false;
+  const auto size      = static_cast<uint32_t>(recordSize(header));
+  const auto remaining = windowBytes - position.end % windowBytes;
+  const auto skip      = size > remaining ? remaining : 0;
+  if (skip + size > m_state->capacity - position.end)
+    return false;
+  if (skip >= sizeof(Padding)) {
+    auto* padding = m_state->at(m_state->writer, position.end, true);
+    if (!padding)
+      return false;
+    const Padding marker{Padding::tag, skip};
+    std::memcpy(padding, &marker, sizeof(marker));
   }
-  const auto size     = recordSize(header);
-  const auto sequence = committedSeq();
-  if (sequence == UINT64_MAX) {
+  position.end += skip;
+  auto* output = m_state->at(m_state->writer, position.end, true);
+  if (!output)
     return false;
-  }
-  auto* chunkHeader = m_state->reserve(size);
-  if (!chunkHeader)
-    return false;
-  const auto offset = chunkHeader->committedBytes.load(std::memory_order_acquire);
-  auto* output      = reinterpret_cast<std::byte*>(chunkHeader) + headerBytes + offset;
   std::memcpy(output, &header, sizeof(header));
   size_t used = sizeof(header);
   for (const auto text : {path, target}) {
@@ -393,9 +384,9 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
     }
   }
   std::memset(output + used, 0, size - used);
-  // No reader can enter this record until both strings and padding are complete.
-  chunkHeader->committedBytes.store(offset + size, std::memory_order_release);
-  m_state->header().committedSeq.store(sequence + 1, std::memory_order_release);
+  m_state->header().committedEnd.store(position.end + size, std::memory_order_release);
+  m_state->header().committedSeq.store(position.sequence + 1,
+                                       std::memory_order_release);
   return true;
 }
 
@@ -508,8 +499,7 @@ struct MaterializedDelta::State
 
   std::shared_ptr<DeltaShm::State> log;
   Window reader;
-  Cursor cursor;
-  std::atomic<uint64_t> sequence{0};
+  std::atomic<uint64_t> position{Position{headerBytes, 0}.packed()};
   mutable std::shared_mutex mutex;
   OverlayNode root;
   bool baseCleared = false;
@@ -636,7 +626,7 @@ MaterializedDelta::~MaterializedDelta() = default;
 
 uint64_t MaterializedDelta::localSeq() const noexcept
 {
-  return m_state->sequence.load(std::memory_order_acquire);
+  return Position::unpack(m_state->position.load(std::memory_order_acquire)).sequence;
 }
 
 bool MaterializedDelta::replay(const BaseSnapshotView* base)
@@ -645,26 +635,25 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
   if (base && base->header().generation != state.log->generation) {
     return false;
   }
-  const auto& published = state.log->header().committedSeq;
-  if (localSeq() == published.load(std::memory_order_acquire)) {
+  if (localSeq() == state.log->header().committedSeq.load(std::memory_order_acquire)) {
     return true;
   }
   std::unique_lock lock(state.mutex);
-  const auto limit = published.load(std::memory_order_acquire);
-  auto sequence    = localSeq();
-  if (sequence > limit) {
+  const auto limit = state.log->position();
+  auto cursor      = Position::unpack(state.position.load(std::memory_order_relaxed));
+  if (!limit.valid(state.log->capacity) || cursor.sequence > limit.sequence ||
+      cursor.end > limit.end)
     return false;
-  }
-  while (sequence < limit) {
-    auto cursor       = state.cursor;
-    const auto record = state.log->readNext(state.reader, cursor);
-    if (!record) {
+  while (cursor.sequence < limit.sequence) {
+    const auto record = state.log->readNext(state.reader, cursor, limit);
+    if (!record)
       return false;
-    }
+    cursor.end += static_cast<uint32_t>(recordSize(record->header));
+    ++cursor.sequence;
+    if (cursor.sequence < limit.sequence && cursor.end == limit.end)
+      return false;
     state.apply(*record, base);
-    cursor.offset += recordSize(record->header);
-    state.cursor = cursor;
-    state.sequence.store(++sequence, std::memory_order_release);
+    state.position.store(cursor.packed(), std::memory_order_release);
   }
   return true;
 }

@@ -18,16 +18,13 @@ struct alignas(64) DeltaLogHeader
   uint32_t windowSize = windowBytes;
   uint32_t capacityBytes;
   uint32_t baseGeneration;
-  std::atomic<uint32_t> nextChunkId{0};
-  std::atomic<uint64_t> committedBytes{0};
-  std::atomic<uint64_t> committedSeq{0};
-  uint8_t reserved[24]{};
+  std::atomic<uint32_t> committedEnd{0};
+  std::atomic<uint32_t> committedSeq{0};
+  uint8_t reserved[40]{};
 };
 
 static_assert(sizeof(DeltaLogHeader) == 64 && alignof(DeltaLogHeader) == 64);
-static_assert(offsetof(DeltaLogHeader, committedBytes) == 24);
-static_assert(offsetof(DeltaLogHeader, committedSeq) == 32);
-static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(offsetof(DeltaLogHeader, committedEnd) == 16);
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 enum class DeltaOp : uint8_t
