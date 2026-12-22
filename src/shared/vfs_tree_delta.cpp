@@ -397,12 +397,12 @@ namespace
     const OverlayNode* overlay;
     uint32_t baseId;
     std::wstring_view name;
-    std::wstring_view target;
+    TargetPathView target;
     VfsNodeFlags flags;
 
     DecodedChildEntry copy() const
     {
-      return {std::wstring(name), std::wstring(target), flags};
+      return {std::wstring(name), target.copy(), flags};
     }
   };
 
@@ -425,8 +425,8 @@ namespace
     if (!overlay) {
       return std::nullopt;
     }
-    return EffectiveNode{overlay, baseId, overlay->name, overlay->target,
-                         overlay->flags};
+    return EffectiveNode{overlay, baseId, overlay->name,
+                         TargetPathView{overlay->target}, overlay->flags};
   }
 
   uint32_t baseChild(const BaseSnapshotView* base, uint32_t parentId,
@@ -561,7 +561,7 @@ struct MaterializedDelta::State
     }
     if (op == DeltaOp::RemoveMapping || op == DeltaOp::DeleteTombstone) {
       if (!existing || (op == DeltaOp::RemoveMapping && !record.target.empty() &&
-                        !ntCiEquals(normalizeVfsPathKey(existing->target),
+                        !ntCiEquals(normalizeVfsPathKey(existing->target.copy()),
                                     normalizeVfsPathKey(record.target)))) {
         return;
       }
@@ -661,7 +661,7 @@ MaterializedDelta::resolveCreateTarget(std::wstring_view path,
   auto parent = m_state->start(base);
   VfsPathComponents parts(path);
   auto suffix = parts;
-  std::optional<std::wstring_view> target;
+  std::optional<TargetPathView> target;
   for (auto name = parts.next(); !name.empty(); name = parts.next()) {
     const auto node = descend(parent, name, base);
     if (!node) {
@@ -676,7 +676,7 @@ MaterializedDelta::resolveCreateTarget(std::wstring_view path,
   if (!target) {
     return std::nullopt;
   }
-  std::wstring result(*target);
+  auto result = target->copy();
   for (auto name = suffix.next(); !name.empty(); name = suffix.next()) {
     if (!result.empty() && result.back() != L'\\' && result.back() != L'/') {
       result.push_back(L'\\');

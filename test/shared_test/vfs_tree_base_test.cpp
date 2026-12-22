@@ -12,6 +12,14 @@ static_assert(sizeof(BaseSnapshotHeader) == 64 && alignof(BaseSnapshotHeader) ==
 static_assert(sizeof(BaseNode) == 32 && alignof(BaseNode) == 8);
 static_assert(sizeof(InverseEntry) == 16 && alignof(InverseEntry) == 8);
 
+TEST(VfsTreeBaseTest, CopiesBorrowedTargetPartsWithoutNormalizingTheirSpelling)
+{
+  const TargetPathView split{LR"(\\server\mods/Ä\)", L"Mixed.ESP"};
+  EXPECT_EQ(LR"(\\server\mods/Ä\Mixed.ESP)", split.copy());
+  EXPECT_EQ(L"single", TargetPathView{L"single"}.copy());
+  EXPECT_TRUE(TargetPathView{}.empty());
+}
+
 TEST(VfsTreeBaseTest, CanonicalKeysDistinguishUncFromRelativePaths)
 {
   EXPECT_EQ(L"C:", normalizeVfsPathKey(L"C:\\"));
@@ -76,7 +84,7 @@ TEST(VfsTreeBaseTest, StagingAndSnapshotAgreeOnUtf16PathsAndDummyParents)
     EXPECT_EQ(staged->name, decoded->name);
     EXPECT_EQ(staged->flags, decoded->flags);
     EXPECT_EQ(target, staged->target);
-    EXPECT_EQ(target, decoded->target);
+    EXPECT_EQ(target, decoded->target.copy());
   };
   check(L"C:\\", L"");
   check(L"c:/games/Data/./ärger.ESP", L"D:/Ä.esp");
@@ -122,7 +130,7 @@ TEST(VfsTreeBaseTest, OverlaysPreserveDirectoryChildrenAndReplaceFileDisplayCase
       snapshot->nodeAt(snapshot->findNodeId(L"C:/DATA/MOD/PLUGIN.esp"));
   ASSERT_TRUE(decoded);
   EXPECT_EQ(L"Plugin.ESP", decoded->name);
-  EXPECT_EQ(L"second", decoded->target);
+  EXPECT_EQ(L"second", decoded->target.copy());
   EXPECT_EQ(snapshot->findNodeId(L"C:/Data"), decoded->nearestCreateTargetId);
 }
 
@@ -257,7 +265,7 @@ TEST(VfsTreeBaseTest, NamedProducerAndReaderHaveReadOnlyPagesAndExactLogicalSize
   producer.reset();
   const auto file = reader->nodeAt(reader->findNodeId(L"c:/data/MOD.ESP"));
   ASSERT_TRUE(file);
-  EXPECT_EQ(L"target", file->target);
+  EXPECT_EQ(L"target", file->target.copy());
   reader.reset();
   EXPECT_FALSE(BaseSnapshot::openReadOnly(name.c_str()));
 }
@@ -279,7 +287,7 @@ TEST(VfsTreeBaseTest, FindsEveryChildAndInverseAcrossMultiplePages)
     const auto name = std::to_wstring(index) + L".dll";
     const auto file = snapshot->nodeAt(snapshot->findNodeId(L"DATA/" + name));
     ASSERT_TRUE(file) << index;
-    EXPECT_EQ(L"D:/Mods/" + name, file->target);
+    EXPECT_EQ(L"D:/Mods/" + name, file->target.copy());
     EXPECT_EQ(L"Data/" + name, snapshot->findInverse(L"d:/mods//./" + name));
   }
 }

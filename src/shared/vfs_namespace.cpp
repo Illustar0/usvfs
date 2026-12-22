@@ -23,7 +23,7 @@ namespace
 
   DecodedChildEntry copyNode(const DecodedBaseNode& node)
   {
-    return {std::wstring(node.name), std::wstring(node.target), node.flags};
+    return {std::wstring(node.name), node.target.copy(), node.flags};
   }
 }  // namespace
 

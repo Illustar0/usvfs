@@ -120,10 +120,21 @@ static_assert(sizeof(BaseSnapshotHeader) == 64 && alignof(BaseSnapshotHeader) ==
 static_assert(sizeof(BaseNode) == 32 && alignof(BaseNode) == 8);
 static_assert(sizeof(InverseEntry) == 16 && alignof(InverseEntry) == 8);
 
+// Both parts borrow their storage. Only callers returning an owned path need
+// to join them, so tree traversal and validation remain allocation-free.
+struct TargetPathView
+{
+  std::wstring_view prefix;
+  std::wstring_view fileName{};
+
+  bool empty() const noexcept { return prefix.empty() && fileName.empty(); }
+  std::wstring copy() const;
+};
+
 struct DecodedBaseNode
 {
   std::wstring_view name;
-  std::wstring_view target;
+  TargetPathView target;
   VfsNodeFlags flags;
   uint32_t parentId;
   uint32_t firstChildIndex;

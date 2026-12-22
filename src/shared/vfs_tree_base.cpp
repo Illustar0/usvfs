@@ -79,21 +79,21 @@ namespace
   {
     VfsPathComponents parts(path);
     auto suffix = parts;
-    std::optional<std::wstring_view> target;
+    std::optional<TargetPathView> target;
     for (auto name = parts.next(); !name.empty(); name = parts.next()) {
       const auto node = descend(name);
       if (!node) {
         break;
       }
       if (node->flags & VFS_FLAG_CREATETARGET) {
-        target = node->target;
+        target = TargetPathView{node->target};
         suffix = parts;
       }
     }
     if (!target) {
       return std::nullopt;
     }
-    std::wstring result(*target);
+    auto result = target->copy();
     for (auto name = suffix.next(); !name.empty(); name = suffix.next()) {
       if (!result.empty() && !isSeparator(result.back())) {
         result.push_back(L'\\');
@@ -132,6 +132,18 @@ namespace
     return node;
   }
 }  // namespace
+
+std::wstring TargetPathView::copy() const
+{
+  if (fileName.empty()) {
+    return std::wstring(prefix);
+  }
+  std::wstring result;
+  result.reserve(prefix.size() + fileName.size());
+  result.append(prefix);
+  result.append(fileName);
+  return result;
+}
 
 std::wstring normalizeVfsPathKey(std::wstring_view path)
 {
@@ -503,7 +515,7 @@ std::optional<DecodedBaseNode> BaseSnapshotView::nodeAt(uint32_t id) const noexc
     return std::nullopt;
   }
   return DecodedBaseNode{*name,
-                         *target,
+                         TargetPathView{*target},
                          node.flags,
                          node.parentId,
                          node.firstChildIndex,
