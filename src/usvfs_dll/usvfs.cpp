@@ -39,10 +39,8 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <filesystem>
 #include <mutex>
 
-namespace bfs = boost::filesystem;
 namespace ush = usvfs::shared;
 namespace bip = boost::interprocess;
-namespace ba  = boost::algorithm;
 
 using usvfs::log::ConvertLogLevel;
 
@@ -80,73 +78,9 @@ std::unique_lock<ConnectionMutex> lockConnection(bool canWaitForHooks)
 
 }  // namespace
 
-// this is called for every single file, so it's a bit long winded, but it's
-// as fast as it gets, probably
-//
-template <std::size_t LongestExtension, std::size_t ExtensionsCount>
-bool extensionMatchesCI(
-    std::string_view name,
-    const std::array<std::string_view, ExtensionsCount>& extensionsLC,
-    const std::array<std::string_view, ExtensionsCount>& extensionsUC)
+bool shouldAddToInverseTree(std::wstring_view name)
 {
-  constexpr std::size_t longestExtensionWithDot = LongestExtension + 1;
-
-  // quick check
-  if (name.size() < longestExtensionWithDot) {
-    return false;
-  }
-
-  // for each extension
-  for (std::size_t i = 0; i < ExtensionsCount; ++i) {
-    const std::size_t extensionLength        = extensionsLC[i].size();
-    const std::size_t extensionLengthWithDot = extensionLength + 1;
-
-    // check size
-    if (name.size() < extensionLengthWithDot) {
-      continue;
-    }
-
-    // check dot
-    if (name[name.size() - extensionLengthWithDot] != '.') {
-      continue;
-    }
-
-    // starts at one past the dot
-    const auto* p = name.data() + name.size() - extensionLength;
-
-    // set to false as soon as a character doesn't match
-    bool found = true;
-
-    // for each character in extension
-    for (std::size_t c = 0; c < extensionLength; ++c) {
-      // checking both lowercase and uppercase
-      if (*p != extensionsLC[i][c] && *p != extensionsUC[i][c]) {
-        // neither
-        found = false;
-        break;
-      }
-
-      // matches, check next
-      ++p;
-    }
-
-    if (found) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-bool shouldAddToInverseTree(std::string_view name)
-{
-  static std::array<std::string_view, 2> extensionsLC{"exe", "dll"};
-  static std::array<std::string_view, 2> extensionsUC{"EXE", "DLL"};
-
-  // must be changed if any extension longer than 3 letters is added
-  constexpr std::size_t longestExtension = 3;
-
-  return extensionMatchesCI<longestExtension>(name, extensionsLC, extensionsUC);
+  return ush::ntCiEndsWith(name, L".exe") || ush::ntCiEndsWith(name, L".dll");
 }
 
 //
@@ -607,55 +541,56 @@ BOOL WINAPI usvfsGetVFSProcessList2(size_t* count, DWORD** buffer)
 
 void WINAPI usvfsClearVirtualMappings()
 {
-  context->redirectionTable()->clear();
-  context->inverseTable()->clear();
+  context->vfs().clear();
 }
 
-/// ensure the specified path exists. If a physical path of the same name
-/// exists, it is inserted into the virtual directory as an empty reference. If
-/// the path doesn't exist virtually and can't be cloned from a physical
-/// directory, this returns false
-/// \todo if this fails (i.e. not all intermediate directories exists) any
-/// intermediate directories already created aren't removed
-bool assertPathExists(usvfs::RedirectionTreeContainer& table, LPCWSTR path)
+// A missing parent can be real below the last mapped directory. Dummies keep
+// that physical prefix for later links without redirecting opens.
+static bool assertPathExists(ush::VfsNamespace& vfs, std::wstring_view path)
 {
-  bfs::path p(path);
-  p = p.parent_path();
-
-  usvfs::RedirectionTree::NodeT* current = table.get();
-
-  for (auto iter = p.begin(); iter != p.end(); iter = ush::nextIter(iter, p.end())) {
-    if (current->exists(iter->string().c_str())) {
-      // subdirectory exists virtually, all good
-      usvfs::RedirectionTree::NodePtrT found = current->node(iter->string().c_str());
-      current                                = found.get().get();
-    } else {
-      // targetPath is relative to the last rerouted "real" path. This means
-      // that if virtual c:/foo maps to real c:/windows then creating virtual
-      // c:/foo/bar will map to real c:/windows/bar
-      bfs::path targetPath = current->data().linkTarget.size() > 0
-                                 ? bfs::path(current->data().linkTarget.c_str()) / *iter
-                                 : *iter / "\\";
-
-      // is_directory returns false for symlinks and reparse points,
-      // which causes this function to fail if the target path contains
-      // either of those. paths containing reparse points is a common
-      // scenario when running under Wine, so check for those explicitly.
-      // this check could have a false positive if the path contains a
-      // symlink to a file, but such a scenario is extremely unlikely.
-      if (is_directory(targetPath) || is_symlink(targetPath) ||
-          status(targetPath).type() == bfs::file_type::reparse_file) {
-        usvfs::RedirectionTree::NodePtrT newNode =
-            table.addDirectory(current->path() / *iter, targetPath.string().c_str(),
-                               ush::FLAG_DUMMY, false);
-        current = newNode.get().get();
-      } else {
-        spdlog::get("usvfs")->info("{} doesn't exist", targetPath.c_str());
+  ush::VfsPathComponents parts(path);
+  auto name = parts.next();
+  std::wstring key;
+  std::wstring physical;
+  if (name == L"\\\\") {
+    const auto server = parts.next();
+    const auto share  = parts.next();
+    if (server.empty() || share.empty()) {
+      return false;
+    }
+    key = L"\\\\";
+    key.append(server).push_back(L'\\');
+    name = share;
+  }
+  for (auto next = parts.next(); !next.empty(); next = parts.next()) {
+    key.append(name);
+    if (const auto node = vfs.findNode(key)) {
+      if (!(node->flags & ush::VFS_FLAG_DIRECTORY)) {
         return false;
       }
+      physical = node->target.empty() ? key : node->target;
+    } else {
+      if (physical.empty()) {
+        physical = key;
+      } else {
+        if (physical.back() != L'\\' && physical.back() != L'/') {
+          physical.push_back(L'\\');
+        }
+        physical.append(name);
+      }
+      if (physical.size() == 2 && physical[1] == L':') {
+        physical.push_back(L'\\');
+      }
+      const auto attributes = ::GetFileAttributesW(ush::toWin32Path(physical).c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES ||
+          !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+      }
+      vfs.addDirectory(key, physical, ush::VFS_FLAG_DUMMY, false);
     }
+    key.push_back(L'\\');
+    name = next;
   }
-
   return true;
 }
 
@@ -668,31 +603,22 @@ static std::wstring treeKeyOfLinkPath(LPCWSTR path)
   return dosPath ? usvfs::treeKeyOf(*dosPath) : std::wstring(path);
 }
 
-static bool fileNameInSkipSuffixes(const std::string& fileNameUtf8,
-                                   const std::vector<std::string>& skipFileSuffixes)
+static std::vector<std::wstring> wideSkipList(const std::vector<std::string>& entries)
 {
-  for (const auto& skipFileSuffix : skipFileSuffixes) {
-    if (boost::algorithm::iends_with(fileNameUtf8, skipFileSuffix)) {
-      spdlog::get("usvfs")->debug(
-          "file '{}' should be skipped, matches file suffix '{}'", fileNameUtf8,
-          skipFileSuffix);
-      return true;
-    }
+  std::vector<std::wstring> result;
+  result.reserve(entries.size());
+  for (const auto& entry : entries) {
+    result.push_back(ush::string_cast<std::wstring>(entry, ush::CodePage::UTF8));
   }
-  return false;
+  return result;
 }
 
-static bool fileNameInSkipDirectories(const std::string& directoryNameUtf8,
-                                      const std::vector<std::string>& skipDirectories)
+static bool fileNameInSkipSuffixes(std::wstring_view name,
+                                   const std::vector<std::wstring>& suffixes)
 {
-  for (const auto& skipDir : skipDirectories) {
-    if (boost::algorithm::iequals(directoryNameUtf8, skipDir)) {
-      spdlog::get("usvfs")->debug("directory '{}' should be skipped",
-                                  directoryNameUtf8);
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(suffixes, [&](const auto& suffix) {
+    return ush::ntCiEndsWith(name, suffix);
+  });
 }
 
 BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
@@ -701,40 +627,24 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
   // TODO difference between winapi and ntdll api regarding system32 vs syswow64
   // (and other windows links?)
   try {
-    const std::wstring destinationKey = treeKeyOfLinkPath(destination);
-    if (!assertPathExists(context->redirectionTable(), destinationKey.c_str())) {
+    auto& vfs                 = context->vfs();
+    const auto destinationKey = treeKeyOfLinkPath(destination);
+    if (!assertPathExists(vfs, destinationKey)) {
       SetLastError(ERROR_PATH_NOT_FOUND);
       return FALSE;
     }
-
-    const auto skipFileSuffixes = context->skipFileSuffixes();
-
-    std::string sourceU8 = ush::string_cast<std::string>(source, ush::CodePage::UTF8);
-
-    // Check if the file should be skipped
-    if (fileNameInSkipSuffixes(sourceU8, skipFileSuffixes)) {
-      // return false when we want to fail when the file is skipped
+    if (fileNameInSkipSuffixes(source, wideSkipList(context->skipFileSuffixes()))) {
       return (flags & LINKFLAG_FAILIFSKIPPED) ? FALSE : TRUE;
     }
-
-    const auto file = context->redirectionTable().addFile(
-        bfs::path(destinationKey), usvfs::RedirectionDataLocal(sourceU8), 0,
-        !(flags & LINKFLAG_FAILIFEXISTS));
-    if (!file) {
+    if (!vfs.addFile(destinationKey, source, 0, !(flags & LINKFLAG_FAILIFEXISTS))) {
       SetLastError(ERROR_FILE_EXISTS);
       return FALSE;
     }
-
-    if (shouldAddToInverseTree(sourceU8)) {
-      std::string destinationU8 =
-          ush::string_cast<std::string>(destination, ush::CodePage::UTF8);
-
-      context->inverseTable().addFile(bfs::path(treeKeyOfLinkPath(source)),
-                                      usvfs::RedirectionDataLocal(destinationU8), 0,
-                                      true);
+    if (shouldAddToInverseTree(source) &&
+        !vfs.setInverse(treeKeyOfLinkPath(source), destination)) {
+      SetLastError(ERROR_INVALID_DATA);
+      return FALSE;
     }
-
-    context->updateParameters();
     return TRUE;
   } catch (const std::exception& e) {
     spdlog::get("usvfs")->error("failed to copy file {}", e.what());
@@ -742,18 +652,6 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
     SetLastError(ERROR_INVALID_DATA);
     return FALSE;
   }
-}
-
-/**
- * @brief extract the flags relevant to redirection
- */
-static usvfs::shared::TreeFlags convertRedirectionFlags(unsigned int flags)
-{
-  usvfs::shared::TreeFlags result = 0;
-  if (flags & LINKFLAG_CREATETARGET) {
-    result |= usvfs::shared::FLAG_CREATETARGET;
-  }
-  return result;
 }
 
 BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
@@ -766,91 +664,62 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
       return FALSE;
     }
 
-    const std::wstring destinationKey = treeKeyOfLinkPath(destination);
-    if (!assertPathExists(context->redirectionTable(), destinationKey.c_str())) {
+    auto& vfs                 = context->vfs();
+    const auto destinationKey = treeKeyOfLinkPath(destination);
+    if (!assertPathExists(vfs, destinationKey)) {
       SetLastError(ERROR_PATH_NOT_FOUND);
       return FALSE;
     }
-
-    std::string sourceU8 =
-        ush::string_cast<std::string>(source, ush::CodePage::UTF8) + "\\";
-
-    context->redirectionTable().addDirectory(
-        destinationKey, usvfs::RedirectionDataLocal(sourceU8),
-        usvfs::shared::FLAG_DIRECTORY | convertRedirectionFlags(flags),
-        (flags & LINKFLAG_CREATETARGET) != 0);
-
-    const auto skipDirectories  = context->skipDirectories();
-    const auto skipFileSuffixes = context->skipFileSuffixes();
-
-    if ((flags & LINKFLAG_RECURSIVE) != 0) {
-      std::wstring sourceP(source);
-      std::wstring sourceW         = sourceP + L"\\";
-      std::wstring destinationW    = destinationKey + L"\\";
-      sourceP                      = ush::toWin32Path(sourceP);
-      const std::wstring sourceKey = treeKeyOfLinkPath(source);
-
-      for (winapi::ex::wide::FileResult file :
-           winapi::ex::wide::quickFindFiles(sourceP.c_str(), L"*")) {
-        if (file.attributes & FILE_ATTRIBUTE_DIRECTORY) {
-          if ((file.fileName != L".") && (file.fileName != L"..")) {
-
-            const auto nameU8 = ush::string_cast<std::string>(file.fileName.c_str(),
-                                                              ush::CodePage::UTF8);
-            // Check if the directory should be skipped
-            if (fileNameInSkipDirectories(nameU8, skipDirectories)) {
-              // Fail if we desire to fail when a dir/file is skipped
-              if (flags & LINKFLAG_FAILIFSKIPPED) {
-                spdlog::get("usvfs")->debug(
-                    "directory '{}' skipped, failing as defined by link flags", nameU8);
-                return FALSE;
-              }
-
-              continue;
-            }
-
-            if (!usvfsVirtualLinkDirectoryStatic((sourceW + file.fileName).c_str(),
-                                                 (destinationW + file.fileName).c_str(),
-                                                 flags)) {
-              return FALSE;
-            }
-          }
-        } else {
-          const auto nameU8 =
-              ush::string_cast<std::string>(file.fileName.c_str(), ush::CodePage::UTF8);
-
-          // Check if the file should be skipped
-          if (fileNameInSkipSuffixes(nameU8, skipFileSuffixes)) {
-            // Fail if we desire to fail when a dir/file is skipped
-            if (flags & LINKFLAG_FAILIFSKIPPED) {
-              spdlog::get("usvfs")->debug(
-                  "file '{}' skipped, failing as defined by link flags", nameU8);
-              return FALSE;
-            }
-
-            continue;
-          }
-
-          // TODO could save memory here by storing only the file name for the
-          // source and constructing the full name using the parent directory
-          context->redirectionTable().addFile(
-              bfs::path(destinationKey) / nameU8,
-              usvfs::RedirectionDataLocal(sourceU8 + nameU8), 0, true);
-
-          if (shouldAddToInverseTree(nameU8)) {
-            std::string destinationU8 =
-                ush::string_cast<std::string>(destination, ush::CodePage::UTF8) + "\\";
-
-            context->inverseTable().addFile(
-                bfs::path(sourceKey) / nameU8,
-                usvfs::RedirectionDataLocal(destinationU8 + nameU8), 0, true);
-          }
-        }
+    const bool createTarget    = (flags & LINKFLAG_CREATETARGET) != 0;
+    const std::wstring sourceW = std::wstring(source) + L"\\";
+    if (!vfs.addDirectory(destinationKey, sourceW,
+                          createTarget ? ush::VFS_FLAG_CREATETARGET : 0,
+                          createTarget)) {
+      const auto existing = vfs.findNode(destinationKey);
+      if (createTarget || !existing || !(existing->flags & ush::VFS_FLAG_DIRECTORY)) {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
       }
     }
 
-    context->updateParameters();
-
+    if (flags & LINKFLAG_RECURSIVE) {
+      const auto skipDirectories  = wideSkipList(context->skipDirectories());
+      const auto skipFileSuffixes = wideSkipList(context->skipFileSuffixes());
+      const auto sourceP          = ush::toWin32Path(source);
+      const auto sourceKey        = treeKeyOfLinkPath(source) + L"\\";
+      const auto destinationW     = destinationKey + L"\\";
+      for (const auto& file : winapi::ex::wide::quickFindFiles(sourceP.c_str(), L"*")) {
+        const auto& name = file.fileName;
+        if (name == L"." || name == L"..") {
+          continue;
+        }
+        const bool directory = (file.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool skipped =
+            directory ? std::ranges::any_of(skipDirectories,
+                                            [&](const auto& entry) {
+                                              return ush::ntCiEquals(name, entry);
+                                            })
+                      : fileNameInSkipSuffixes(name, skipFileSuffixes);
+        if (skipped) {
+          if (flags & LINKFLAG_FAILIFSKIPPED) {
+            return FALSE;
+          }
+          continue;
+        }
+        const auto child = destinationW + name;
+        if (directory) {
+          if (!usvfsVirtualLinkDirectoryStatic((sourceW + name).c_str(), child.c_str(),
+                                               flags)) {
+            return FALSE;
+          }
+        } else if (!vfs.addFile(child, sourceW + name) ||
+                   (shouldAddToInverseTree(name) &&
+                    !vfs.setInverse(sourceKey + name, child))) {
+          SetLastError(ERROR_INVALID_DATA);
+          return FALSE;
+        }
+      }
+    }
     return TRUE;
   } catch (const std::exception& e) {
     spdlog::get("usvfs")->error("failed to copy file {}", e.what());
@@ -908,7 +777,7 @@ BOOL WINAPI usvfsCreateVFSDump(LPSTR buffer, size_t* size)
 {
   assert(size != nullptr);
   std::ostringstream output;
-  usvfs::shared::dumpTree(output, *context->redirectionTable().get());
+  context->vfs().dumpTree(output);
   std::string str = output.str();
   if ((buffer != NULL) && (*size > 0)) {
     strncpy_s(buffer, *size, str.c_str(), _TRUNCATE);
@@ -960,15 +829,16 @@ VOID WINAPI usvfsClearLibraryForceLoads()
 
 VOID WINAPI usvfsPrintDebugInfo()
 {
-  spdlog::get("usvfs")->warn("===== debug {} =====",
-                             context->redirectionTable().shmName());
-  void* buffer      = nullptr;
-  size_t bufferSize = 0;
-  context->redirectionTable().getBuffer(buffer, bufferSize);
+  context->callParameters();
+  const auto& vfs = context->vfs();
+  spdlog::get("usvfs")->warn("===== debug {} =====", vfs.shmName());
+  const void* buffer = nullptr;
+  size_t bufferSize  = 0;
+  const auto owner   = vfs.getBuffer(buffer, bufferSize);
   std::ostringstream temp;
   for (size_t i = 0; i < bufferSize; ++i) {
     temp << std::hex << std::setfill('0') << std::setw(2)
-         << (unsigned)reinterpret_cast<char*>(buffer)[i] << " ";
+         << static_cast<unsigned>(static_cast<const unsigned char*>(buffer)[i]) << " ";
     if ((i % 16) == 15) {
       spdlog::get("usvfs")->info("{}", temp.str());
       temp.str("");
@@ -978,8 +848,7 @@ VOID WINAPI usvfsPrintDebugInfo()
   if (!temp.str().empty()) {
     spdlog::get("usvfs")->info("{}", temp.str());
   }
-  spdlog::get("usvfs")->warn("===== / debug {} =====",
-                             context->redirectionTable().shmName());
+  spdlog::get("usvfs")->warn("===== / debug {} =====", vfs.shmName());
 }
 
 const char* WINAPI usvfsVersionString()

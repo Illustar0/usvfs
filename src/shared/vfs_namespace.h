@@ -1,0 +1,86 @@
+#pragma once
+
+#include "vfs_tree_delta.h"
+
+#include <iosfwd>
+#include <shared_mutex>
+
+namespace usvfs::shared
+{
+struct VfsPublication
+{
+  uint32_t generation;
+  std::string baseShmName;
+  std::string deltaShmPrefix;
+};
+
+// The host stages one mount at a time. Attached namespaces pin the generation they
+// opened, even while the host builds the next one. Never acquire a HookContext
+// lock from here: publication can run under shared context access.
+class VfsNamespace
+{
+public:
+  static VfsNamespace createHost(std::string instanceName);
+  static VfsNamespace openAttached(std::string instanceName, uint32_t generation);
+  bool isHost() const noexcept { return m_host; }
+  VfsPublication ensurePublished();
+  void clear();
+
+  bool addFile(std::wstring_view path, std::wstring_view target, VfsNodeFlags flags = 0,
+               bool overwrite = true);
+  bool addDirectory(std::wstring_view path, std::wstring_view target,
+                    VfsNodeFlags flags = VFS_FLAG_DIRECTORY, bool overwrite = true);
+  bool addChildFile(std::wstring_view parent, std::wstring_view name,
+                    std::wstring_view target, VfsNodeFlags flags = 0,
+                    bool overwrite = true);
+  bool addChildDirectory(std::wstring_view parent, std::wstring_view name,
+                         std::wstring_view target,
+                         VfsNodeFlags flags = VFS_FLAG_DIRECTORY,
+                         bool overwrite     = true);
+  bool removeMapping(std::wstring_view path, std::wstring_view expectedTarget = {});
+  bool addTombstone(std::wstring_view path, std::wstring_view recreateTarget);
+  bool setInverse(std::wstring_view source, std::wstring_view target,
+                  bool overwrite = true);
+
+  std::optional<DecodedChildEntry> findNode(std::wstring_view path) const;
+  std::optional<std::wstring> findInverse(std::wstring_view source) const;
+  enum class TombstoneUse
+  {
+    Lookup,
+    Recreate
+  };
+  std::optional<std::wstring>
+  findTombstone(std::wstring_view path, TombstoneUse use = TombstoneUse::Lookup) const;
+  std::optional<std::wstring> resolveCreateTarget(std::wstring_view path) const;
+  std::optional<std::vector<DecodedChildEntry>>
+  listDirectoryChildren(std::wstring_view path) const;
+
+  void dumpTree(std::ostream& output) const;
+  std::string shmName() const;
+  // The caller keeps the returned owner until it finishes reading the bytes.
+  std::shared_ptr<const BaseSnapshot> getBuffer(const void*& buffer,
+                                                size_t& size) const;
+
+private:
+  VfsNamespace(std::string instanceName, uint32_t generation, bool host);
+  VfsPublication names(uint32_t generation) const;
+  const BaseSnapshotView* base() const noexcept;
+  const MaterializedDelta* overlay() const;
+  std::optional<DecodedChildEntry> lookup(std::wstring_view path) const;
+  std::optional<std::vector<DecodedChildEntry>>
+  childrenOf(std::wstring_view path) const;
+  bool upsert(std::wstring_view path, std::wstring_view target, VfsNodeFlags flags,
+              bool overwrite);
+
+  mutable std::shared_mutex m_mutex;
+  const std::string m_instance;
+  const bool m_host;
+  bool m_frozen;
+  VfsPublication m_publication;
+  StagingTree m_staging;
+  std::unordered_map<std::wstring, std::wstring, NtCiHash, NtCiEqual> m_tombstones;
+  std::shared_ptr<BaseSnapshot> m_base;
+  std::optional<DeltaShm> m_delta;
+  std::unique_ptr<MaterializedDelta> m_materialized;
+};
+}  // namespace usvfs::shared

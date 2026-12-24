@@ -96,11 +96,26 @@ std::string SharedParameters::currentInverseSHMName() const
   return {m_currentInverseSHMName.begin(), m_currentInverseSHMName.end()};
 }
 
+uint32_t SharedParameters::vfsGeneration() const
+{
+  bi::scoped_lock lock(m_mutex);
+  return m_vfsGeneration;
+}
+
+void SharedParameters::setVfsGeneration(uint32_t generation, const std::string& base,
+                                        const std::string& delta)
+{
+  bi::scoped_lock lock(m_mutex);
+  // Concurrent callers may finish publishing in a different order.
+  if (generation > m_vfsGeneration) {
+    setSHMNames(base, delta);
+    m_vfsGeneration = generation;
+  }
+}
+
 void SharedParameters::setSHMNames(const std::string& current,
                                    const std::string& inverse)
 {
-  bi::scoped_lock lock(m_mutex);
-
   m_currentSHMName.assign(current.begin(), current.end());
   m_currentInverseSHMName.assign(inverse.begin(), inverse.end());
 }

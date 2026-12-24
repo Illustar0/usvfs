@@ -18,7 +18,6 @@
 
 namespace ulog = usvfs::log;
 namespace ush  = usvfs::shared;
-namespace bfs  = boost::filesystem;
 
 using usvfs::UnicodeString;
 
@@ -98,19 +97,11 @@ RedirectionInfo applyReroute(const usvfs::HookContext::ConstPtr& context,
     return result;
   }
 
-  // if the path is in the redirection tree, replace it with the path to the mapped file
-  const auto node =
-      context->redirectionTable()->findNode(bfs::path(usvfs::treeKeyOf(*path)));
-  if (node.get() == nullptr) {
+  const auto node = context->vfs().findNode(usvfs::treeKeyOf(*path));
+  if (!node || (node->flags & ush::VFS_FLAG_DUMMY) || node->target.empty()) {
     return result;
   }
-  std::optional<ush::DosPath> reroutedPath;
-  if (!node->data().linkTarget.empty()) {
-    reroutedPath = ush::DosPath::fromFullPath(ush::string_cast<std::wstring>(
-        node->data().linkTarget.c_str(), ush::CodePage::UTF8));
-  } else if (node->isDirectory()) {
-    reroutedPath = ush::DosPath::fromFullPath(node->path().wstring());
-  }
+  const auto reroutedPath = ush::DosPath::fromFullPath(node->target);
   if (reroutedPath) {
     result = RedirectionInfo(reroutedPath->ntPath(), true);
   }

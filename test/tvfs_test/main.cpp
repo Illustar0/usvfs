@@ -132,31 +132,6 @@ public:
 private:
 };
 
-TEST_F(USVFSTest, CanResizeRedirectiontree)
-{
-  using usvfs::shared::MissingThrow;
-  ASSERT_NO_THROW({
-    usvfs::RedirectionTreeContainer container("treetest_shm", 1024);
-    for (char i = 'a'; i <= 'z'; ++i) {
-      for (char j = 'a'; j <= 'z'; ++j) {
-        std::string name = std::string(R"(C:\temp\)") + i + j;
-        container.addFile(name, usvfs::RedirectionDataLocal("gaga"), false);
-      }
-    }
-
-    ASSERT_EQ("gaga", container->node("C:")
-                          ->node("temp")
-                          ->node("aa", MissingThrow)
-                          ->data()
-                          .linkTarget);
-    ASSERT_EQ("gaga", container->node("C:")
-                          ->node("temp")
-                          ->node("az", MissingThrow)
-                          ->data()
-                          .linkTarget);
-  });
-}
-
 /*
 TEST_F(USVFSTest, CreateFileHookReportsCorrectErrorOnMissingFile)
 {
@@ -445,10 +420,9 @@ TEST(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
   RestoreCurrentDirectory restore;
   constexpr auto first  = LR"(X:\usvfs_first)";
   constexpr auto second = LR"(Y:\usvfs_second)";
-  const usvfs::RedirectionDataLocal target(ush::string_cast<std::string>(
-      test::path_of_test_bin().wstring(), ush::CodePage::UTF8));
+  const auto target     = test::path_of_test_bin().wstring();
   for (const auto directory : {first, second}) {
-    ASSERT_NE(nullptr, context->redirectionTable().addDirectory(directory, target));
+    ASSERT_TRUE(context->vfs().addDirectory(directory, target));
     ASSERT_TRUE(usvfs::hook_SetCurrentDirectoryW(directory));
   }
 
@@ -970,6 +944,7 @@ protected:
   std::wstring dataDir() const { return m_root + L"\\data"; }
   std::wstring longFile() const { return m_longDir + L"\\real.ini"; }
 
+  ush::VfsNamespace& vfs() { return m_context->vfs(); }
   usvfs::RedirectionTreeContainer& tree() { return m_context->redirectionTable(); }
 
   std::wstring m_root;
@@ -1213,8 +1188,8 @@ TEST_F(USVFSTestAuto, DeletedMappingFoldsCasePerUtf16CodeUnit)
 
 TEST_F(USVFSLongPathTest, LastFileDeletionRemovesFakeDirectoryAcrossCaseChanges)
 {
-  tree().addDirectory(dataDir(), usvfs::RedirectionDataLocal(toUtf8(m_root) + "\\"),
-                      usvfs::shared::FLAG_CREATETARGET);
+  ASSERT_TRUE(
+      vfs().addDirectory(dataDir(), m_root + L"\\", ush::VFS_FLAG_CREATETARGET));
   const auto source    = extendedLengthPath(longFile());
   const auto first     = dataDir() + L"\\generated\\first.ini";
   const auto second    = dataDir() + L"\\GENERATED\\second.ini";
@@ -1279,47 +1254,45 @@ TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)
   EXPECT_FALSE(linked);
   EXPECT_EQ(ERROR_FILE_EXISTS, error);
 
-  const auto params = defaultUsvfsParams();
-  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
-  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
-  const auto file = forward->findNode(destination);
-  ASSERT_NE(nullptr, file.get());
-  EXPECT_FALSE(file->isDirectory());
-  EXPECT_STREQ(REAL_FILEA, file->data().linkTarget.c_str());
-  const auto module = inverse->findNode(REAL_FILEW);
-  ASSERT_NE(nullptr, module.get());
-  EXPECT_FALSE(module->isDirectory());
-  EXPECT_EQ(toUtf8(destination), module->data().linkTarget.c_str());
-  EXPECT_EQ(nullptr, inverse->findNode(otherSource).get());
+  char name[128]{};
+  usvfsGetCurrentVFSName(name, sizeof(name));
+  ASSERT_STREQ(R"(Local\usvfs_test_vfs_base_1)", name);
+  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
+  const auto file = reader.findNode(destination);
+  ASSERT_TRUE(file);
+  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(REAL_FILEW, file->target);
+  EXPECT_EQ(destination, reader.findInverse(REAL_FILEW));
+  EXPECT_FALSE(reader.findInverse(otherSource));
 
   EXPECT_TRUE(usvfsVirtualLinkFile(otherSource, destination, 0));
-  const auto replacement = forward->findNode(destination);
-  ASSERT_NE(nullptr, replacement.get());
-  EXPECT_FALSE(replacement->isDirectory());
-  EXPECT_EQ(toUtf8(otherSource), replacement->data().linkTarget.c_str());
+  const auto replacement = reader.findNode(destination);
+  ASSERT_TRUE(replacement);
+  EXPECT_FALSE(replacement->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(otherSource, replacement->target);
+  EXPECT_EQ(destination, reader.findInverse(otherSource));
 }
 
 TEST_F(USVFSTestAuto, VirtualLinkFileExcludesTrailingDotsFromInverseTree)
 {
-  const auto params = defaultUsvfsParams();
-  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
-  const auto initialCount    = inverse->numNodesRecursive();
   constexpr auto source      = LR"(\\?\C:\test.)";
   constexpr auto destination = LR"(C:\usvfs_link.txt)";
   ASSERT_TRUE(usvfsVirtualLinkFile(source, destination, 0));
-
-  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
-  const auto file = forward->findNode(destination);
-  ASSERT_NE(nullptr, file.get());
-  EXPECT_EQ(toUtf8(source), file->data().linkTarget.c_str());
-  EXPECT_EQ(initialCount, inverse->numNodesRecursive());
+  char name[128]{};
+  usvfsGetCurrentVFSName(name, sizeof(name));
+  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
+  const auto file = reader.findNode(destination);
+  ASSERT_TRUE(file);
+  EXPECT_EQ(source, file->target);
+  EXPECT_FALSE(reader.findInverse(LR"(C:\test.)"));
+  EXPECT_FALSE(reader.findInverse(LR"(C:\test)"));
 
   constexpr auto executable = LR"(C:\app.ExE)";
   constexpr auto library    = LR"(C:\plugin.DlL)";
   ASSERT_TRUE(usvfsVirtualLinkFile(executable, LR"(C:\linked.exe)", 0));
   ASSERT_TRUE(usvfsVirtualLinkFile(library, LR"(C:\linked.dll)", 0));
-  EXPECT_NE(nullptr, inverse->findNode(executable).get());
-  EXPECT_NE(nullptr, inverse->findNode(library).get());
+  EXPECT_EQ(LR"(C:\linked.exe)", reader.findInverse(executable));
+  EXPECT_EQ(LR"(C:\linked.dll)", reader.findInverse(library));
 }
 
 TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
@@ -1330,15 +1303,15 @@ TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
   ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(library.parent_path().c_str(),
                                               destination.c_str(), LINKFLAG_RECURSIVE));
 
-  const auto params = defaultUsvfsParams();
-  usvfs::RedirectionTreeContainer forward(params->currentSHMName);
-  usvfs::RedirectionTreeContainer inverse(params->currentInverseSHMName);
-  const auto file = forward->findNode((destination / library.filename()).c_str());
-  ASSERT_NE(nullptr, file.get());
-  EXPECT_FALSE(file->isDirectory());
-  const auto module = inverse->findNode(library.c_str());
-  ASSERT_NE(nullptr, module.get());
-  EXPECT_FALSE(module->isDirectory());
+  char name[128]{};
+  usvfsGetCurrentVFSName(name, sizeof(name));
+  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
+  const auto virtualFile = destination / library.filename();
+  const auto file        = reader.findNode(virtualFile.native());
+  ASSERT_TRUE(file);
+  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(library.native(), file->target);
+  EXPECT_EQ(virtualFile.native(), reader.findInverse(library.native()));
 }
 
 TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedFile)

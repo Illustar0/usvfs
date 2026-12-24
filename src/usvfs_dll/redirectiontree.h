@@ -21,84 +21,70 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #pragma once
 
 #include <directory_tree.h>
+#include <stringcast.h>
+#include <vfs_namespace.h>
 
 namespace usvfs
 {
-
-// typedef boost::interprocess::basic_string<char, std::char_traits<char>,
-// shared::CharAllocatorT> StringT;
-
 namespace shared
 {
-  static const TreeFlags FLAG_CREATETARGET = FLAG_FIRSTUSERFLAG + 0x00;
-}
+  inline constexpr TreeFlags FLAG_CREATETARGET = VFS_FLAG_CREATETARGET;
+  static_assert(FLAG_DIRECTORY == VFS_FLAG_DIRECTORY && FLAG_DUMMY == VFS_FLAG_DUMMY);
+}  // namespace shared
 
 struct RedirectionDataLocal
 {
-
   RedirectionDataLocal(const char* target) : linkTarget(target) {}
-
   RedirectionDataLocal(const std::string& target) : linkTarget(target) {}
-
   std::string linkTarget;
 };
 
-struct RedirectionData
-{
-
-  RedirectionData(const RedirectionData& reference,
-                  const shared::VoidAllocatorT& allocator)
-      : linkTarget(reference.linkTarget.c_str(), allocator)
-  {}
-
-  RedirectionData(const RedirectionDataLocal& reference,
-                  const shared::VoidAllocatorT& allocator)
-      : linkTarget(reference.linkTarget.c_str(), allocator)
-  {}
-
-  RedirectionData(const char* target, const shared::VoidAllocatorT& allocator)
-      : linkTarget(target, allocator)
-  {}
-
-  shared::StringT linkTarget;
-};
-
+using RedirectionData = RedirectionDataLocal;
 std::ostream& operator<<(std::ostream& stream, const RedirectionData& data);
 
-template <>
-inline void shared::dataAssign<RedirectionData>(RedirectionData& destination,
-                                                const RedirectionData& source)
+// Legacy fixture inputs are UTF-8. The namespace itself only accepts UTF-16.
+class RedirectionTreeContainer
 {
-  destination.linkTarget.assign(source.linkTarget.c_str());
-}
+public:
+  explicit RedirectionTreeContainer(shared::VfsNamespace& vfs) : m_vfs(vfs) {}
 
-template <>
-inline RedirectionData
-shared::createDataEmpty<RedirectionData>(const VoidAllocatorT& allocator)
-{
-  return RedirectionData("", allocator);
-}
-
-template <typename T>
-struct shared::SHMDataCreator<RedirectionData, T>
-{
-  static RedirectionData create(T source, const VoidAllocatorT& allocator)
+  template <typename Path>
+  const RedirectionTreeContainer*
+  addFile(const Path& path, const RedirectionDataLocal& data,
+          shared::TreeFlags flags = 0, bool overwrite = true)
   {
-    return RedirectionData(source, allocator);
+    return m_vfs.addFile(wide(path), wide(data.linkTarget), flags, overwrite) ? this
+                                                                              : nullptr;
   }
-};
 
-template <>
-struct shared::SHMDataCreator<RedirectionData, RedirectionData>
-{
-  static RedirectionData create(const RedirectionData& source,
-                                const VoidAllocatorT& allocator)
+  template <typename Path>
+  const RedirectionTreeContainer*
+  addDirectory(const Path& path, const RedirectionDataLocal& data,
+               shared::TreeFlags flags = 0, bool overwrite = true)
   {
-    return RedirectionData(source, allocator);
+    return m_vfs.addDirectory(wide(path), wide(data.linkTarget), flags, overwrite)
+               ? this
+               : nullptr;
   }
-};
 
-using RedirectionTree          = shared::DirectoryTree<RedirectionData>;
-using RedirectionTreeContainer = shared::TreeContainer<RedirectionTree>;
+private:
+  static std::wstring wide(const std::string& path)
+  {
+    return shared::string_cast<std::wstring>(path, shared::CodePage::UTF8);
+  }
+  static std::wstring wide(const char* path)
+  {
+    return shared::string_cast<std::wstring>(path, shared::CodePage::UTF8);
+  }
+  static std::wstring_view wide(std::wstring_view path) { return path; }
+  static std::wstring_view wide(const wchar_t* path) { return path; }
+  static std::wstring_view wide(const std::wstring& path) { return path; }
+  static std::wstring_view wide(const boost::filesystem::path& path)
+  {
+    return path.native();
+  }
+
+  shared::VfsNamespace& m_vfs;
+};
 
 }  // namespace usvfs

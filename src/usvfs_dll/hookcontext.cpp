@@ -57,16 +57,7 @@ void printBuffer(const char* buffer, size_t size)
 
 HookContext::HookContext(const usvfsParameters& params, HMODULE module)
     : m_ConfigurationSHM(bi::open_or_create, params.instanceName, 64 * 1024),
-      m_Parameters(retrieveParameters(params)),
-      m_Tree(m_Parameters->currentSHMName(),
-             4 * 1024 * 1024)  // 4 MiB empirically covers most small setups without
-                               // need to resize
-      ,
-      m_InverseTree(
-          m_Parameters->currentInverseSHMName(),
-          128 * 1024)  // 128 KiB should cover reverse tree for even larger setups
-      ,
-      m_DLLModule(module)
+      m_vfs(retrieveParameters(params)), m_DLLModule(module)
 {
   if (s_Instance != nullptr) {
     throw std::runtime_error("singleton duplicate instantiation (HookContext)");
@@ -77,11 +68,6 @@ HookContext::HookContext(const usvfsParameters& params, HMODULE module)
 
   s_Instance = this;
   ++s_Generation;
-
-  if (m_Tree.get() == nullptr) {
-    USVFS_THROW_EXCEPTION(usage_error()
-                          << ex_msg("shm not found") << ex_msg(params.instanceName));
-  }
 }
 
 void HookContext::remove(const char* instanceName)
@@ -96,13 +82,13 @@ HookContext::~HookContext()
   s_Instance = nullptr;
 }
 
-SharedParameters* HookContext::retrieveParameters(const usvfsParameters& params)
+shared::VfsNamespace HookContext::retrieveParameters(const usvfsParameters& params)
 {
   std::pair<SharedParameters*, SharedMemoryT::size_type> res =
       m_ConfigurationSHM.find<SharedParameters>("parameters");
 
-  if (res.first == nullptr) {
-    // not configured yet
+  const bool host = res.first == nullptr;
+  if (host) {
     spdlog::get("usvfs")->info("create config in {}", ::GetCurrentProcessId());
 
     res.first = m_ConfigurationSHM.construct<SharedParameters>("parameters")(
@@ -117,35 +103,20 @@ SharedParameters* HookContext::retrieveParameters(const usvfsParameters& params)
 
   spdlog::get("usvfs")->info("{} processes", res.first->registeredProcessCount());
 
-  return res.first;
+  m_Parameters = res.first;
+  if (host) {
+    return shared::VfsNamespace::createHost(params.instanceName);
+  }
+  return shared::VfsNamespace::openAttached(params.instanceName,
+                                            m_Parameters->vfsGeneration());
 }
 
 HookContext::ConstPtr HookContext::readAccess(const char*)
 {
   BOOST_ASSERT(s_Instance != nullptr);
 
-  HookContext& context         = *s_Instance;
-  const bool isOutermostAccess = !context.m_Lock.isHeldByCurrentThread();
-  context.m_Lock.lockShared();
-
-  // the const tables stay on the block they are on, as readers sharing the lock cannot
-  // move them, so the outermost access of a thread that finds a table outdated reads
-  // under the exclusive lock and moves the tables first; a nested access reads the
-  // block its thread is already reading, which stays valid
-  const bool isMovingTables = isOutermostAccess && (context.m_Tree.isOutdated() ||
-                                                    context.m_InverseTree.isOutdated());
-  if (isMovingTables) {
-    context.m_Lock.unlock();
-    context.m_Lock.lockExclusive();
-  }
-
-  // owns the lock before the tables move, so that a move that throws releases it
-  ConstPtr access(&context, unlockShared);
-  if (isMovingTables) {
-    context.m_Tree.moveToCurrentBlock();
-    context.m_InverseTree.moveToCurrentBlock();
-  }
-  return access;
+  s_Instance->m_Lock.lockShared();
+  return ConstPtr(s_Instance, unlockShared);
 }
 
 HookContext::Ptr HookContext::writeAccess(const char*)
@@ -168,14 +139,13 @@ void HookContext::setDebugParameters(LogLevel level, CrashDumpsType dumpType,
   m_Parameters->setDebugParameters(level, dumpType, dumpPath, delayProcess);
 }
 
-void HookContext::updateParameters() const
-{
-  m_Parameters->setSHMNames(m_Tree.shmName(), m_InverseTree.shmName());
-}
-
 usvfsParameters HookContext::callParameters() const
 {
-  updateParameters();
+  if (m_vfs.isHost()) {
+    const auto publication = m_vfs.ensurePublished();
+    m_Parameters->setVfsGeneration(publication.generation, publication.baseShmName,
+                                   publication.deltaShmPrefix);
+  }
   return m_Parameters->makeLocal();
 }
 

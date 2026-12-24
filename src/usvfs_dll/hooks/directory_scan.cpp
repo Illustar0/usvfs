@@ -1013,14 +1013,13 @@ private:
 // running while the DLL unloads do not touch a destroyed registry.
 DirectoryScans& directoryScans = *new DirectoryScans;
 
-// The children of a directory in the redirection tree that map something, copied out
-// of the tree as it holds them, in UTF-8.
+// Own the names and targets so the scan can outlive the namespace read lock.
 struct TreeDirectorySnapshot
 {
   struct Child
   {
-    std::string name;
-    std::string linkTarget;
+    std::wstring name;
+    std::wstring linkTarget;
   };
 
   std::vector<Child> children;
@@ -1029,7 +1028,7 @@ struct TreeDirectorySnapshot
 // Returns the path of a directory in the redirection tree for the NT path the hooks
 // track, or nothing for one that names no path the tree holds, such as a name relative
 // to a handle the hooks do not track.
-std::optional<bfs::path> treePathOf(const UnicodeString& dirName)
+std::optional<std::wstring> treePathOf(const UnicodeString& dirName)
 {
   // fix directory name. I'd love to know why microsoft sometimes uses "\??\" vs
   // "\\?\"
@@ -1038,7 +1037,7 @@ std::optional<bfs::path> treePathOf(const UnicodeString& dirName)
       dirNameW.starts_with(LR"(\\?\)")
           ? ush::DosPath::fromNt(LR"(\??\)" + std::wstring(dirNameW.substr(4)))
           : ush::DosPath::fromNt(dirNameW);
-  return dirPath ? std::optional(bfs::path(usvfs::treeKeyOf(*dirPath))) : std::nullopt;
+  return dirPath ? std::optional(usvfs::treeKeyOf(*dirPath)) : std::nullopt;
 }
 
 // Returns whether the redirection tree holds a directory, which takes the hook context.
@@ -1046,14 +1045,11 @@ bool isInRedirectionTree(const UnicodeString& dirName)
 {
   using usvfs::HookContext;
   const auto treePath = treePathOf(dirName);
-  return treePath &&
-         READ_CONTEXT()->redirectionTable()->findNode(*treePath).get() != nullptr;
+  return treePath && READ_CONTEXT()->vfs().findNode(*treePath).has_value();
 }
 
-// Copies the children of a directory out of the redirection tree, or returns nothing if
-// the tree does not hold it. Only copies while holding read access to the hook context,
-// which excludes the hooks that change the tree; converting and matching the names is
-// left to gatherVirtualEntries.
+// Only mapped children participate in virtual matching. Physical entries for
+// dummy parents still come from the regular directory scan.
 std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& dirName)
 {
   const auto treePath = treePathOf(dirName);
@@ -1062,25 +1058,16 @@ std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& 
   }
 
   using usvfs::HookContext;
-  const HookContext::ConstPtr context = READ_CONTEXT();
-  const auto node = context->redirectionTable()->findNode(*treePath);
-  if (node.get() == nullptr) {
+  auto entries = READ_CONTEXT()->vfs().listDirectoryChildren(*treePath);
+  if (!entries) {
     return std::nullopt;
   }
   TreeDirectorySnapshot snapshot;
-  snapshot.children.reserve(node->numNodes());
-  for (auto child = node->filesBegin(); child != node->filesEnd(); ++child) {
-    const auto& subNode    = child->second;
-    const auto& linkTarget = subNode->data().linkTarget;
-    // A child without a link target maps nothing, so whatever of it is on disk is
-    // listed with the regular entries. The mapping functions give every directory
-    // they add a link target, and the parents they add are dummies, so such a child
-    // is only made through the tree itself.
-    if (linkTarget.length() == 0 || subNode->hasFlag(usvfs::shared::FLAG_DUMMY)) {
-      continue;
+  snapshot.children.reserve(entries->size());
+  for (auto& entry : *entries) {
+    if (!entry.target.empty() && !(entry.flags & ush::VFS_FLAG_DUMMY)) {
+      snapshot.children.push_back({std::move(entry.name), std::move(entry.target)});
     }
-    snapshot.children.push_back(
-        {subNode->name(), std::string(linkTarget.c_str(), linkTarget.length())});
   }
   return snapshot;
 }
@@ -1107,20 +1094,17 @@ gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
   }
 
   for (const TreeDirectorySnapshot::Child& child : snapshot.children) {
-    std::wstring vName =
-        ush::string_cast<std::wstring>(child.name, ush::CodePage::UTF8);
+    const auto& vName = child.name;
     if (upcasedPattern) {
       UNICODE_STRING name{static_cast<USHORT>(vName.size() * sizeof(WCHAR)),
                           static_cast<USHORT>(vName.size() * sizeof(WCHAR)),
-                          vName.data()};
+                          const_cast<PWSTR>(vName.data())};
       if (!RtlIsNameInExpression(&expression, &name, TRUE, nullptr)) {
         continue;
       }
     }
 
-    matches.push_back(
-        {ush::string_cast<std::wstring>(child.linkTarget, ush::CodePage::UTF8),
-         std::move(vName)});
+    matches.push_back({child.linkTarget, vName});
   }
   return matches;
 }

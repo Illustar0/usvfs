@@ -23,9 +23,8 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "dllimport.h"
 #include "recursive_shared_lock.h"
 #include "redirectiontree.h"
-#include "tree_container.h"
-#include <directory_tree.h>
 #include <exceptionex.h>
+#include <shared_memory.h>
 #include <usvfsparameters.h>
 #include <usvfsparametersprivate.h>
 #include <winapi.h>
@@ -85,19 +84,9 @@ public:
    */
   static std::uint64_t generation();
 
-  /**
-   * @return table containing file redirection information
-   */
-  RedirectionTreeContainer& redirectionTable() { return m_Tree; }
-
-  /**
-   * @return table containing file redirection information
-   */
-  const RedirectionTreeContainer& redirectionTable() const { return m_Tree; }
-
-  RedirectionTreeContainer& inverseTable() { return m_InverseTree; }
-
-  const RedirectionTreeContainer& inverseTable() const { return m_InverseTree; }
+  shared::VfsNamespace& vfs() { return m_vfs; }
+  const shared::VfsNamespace& vfs() const { return m_vfs; }
+  RedirectionTreeContainer& redirectionTable() { return m_compatibilityTable; }
 
   /**
    * @return the parameters passed in on dll initialisation
@@ -155,13 +144,11 @@ public:
                           const std::string& dumpPath,
                           std::chrono::milliseconds delayProcess);
 
-  void updateParameters() const;
-
 private:
   static void unlock(HookContext* instance);
   static void unlockShared(const HookContext* instance);
 
-  SharedParameters* retrieveParameters(const usvfsParameters& params);
+  shared::VfsNamespace retrieveParameters(const usvfsParameters& params);
 
 private:
   static HookContext* s_Instance;
@@ -169,8 +156,8 @@ private:
 
   shared::SharedMemoryT m_ConfigurationSHM;
   SharedParameters* m_Parameters{nullptr};
-  RedirectionTreeContainer m_Tree;
-  RedirectionTreeContainer m_InverseTree;
+  mutable shared::VfsNamespace m_vfs;
+  RedirectionTreeContainer m_compatibilityTable{m_vfs};
 
   mutable std::map<DataIDT, boost::any> m_CustomData;
 

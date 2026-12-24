@@ -19,7 +19,6 @@ using ush::string_cast;
 
 namespace usvfs
 {
-MapTracker k32DeleteTracker;
 MapTracker k32FakeDirTracker;
 }  // namespace usvfs
 

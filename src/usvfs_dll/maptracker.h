@@ -176,7 +176,6 @@ private:
   std::unordered_map<std::wstring, std::wstring, FoldedHash, FoldedEqual> m_map;
 };
 
-extern MapTracker k32DeleteTracker;
 extern MapTracker k32FakeDirTracker;
 
 class RerouteW
@@ -235,59 +234,22 @@ public:
       while (k32FakeDirTracker.erase(dir))
         dir = fs::path(dir).parent_path().wstring();
     } else {
-      // if (m_PathCreated)
-      // addDirectoryMapping(context, fs::path(m_RealPath).parent_path(),
-      // fs::path(m_FileName).parent_path());
-
       spdlog::get("hooks")->info(
           "mapping file in vfs: {}, {}",
           shared::string_cast<std::string>(m_RealPath, shared::CodePage::UTF8),
           shared::string_cast<std::string>(reroutedPath, shared::CodePage::UTF8));
-      context->redirectionTable().addFile(
-          m_RealPath, RedirectionDataLocal(shared::string_cast<std::string>(
-                          reroutedPath, shared::CodePage::UTF8)));
-
-      k32DeleteTracker.erase(m_RealPath);
+      context->vfs().addFile(m_RealPath, reroutedPath);
     }
   }
 
-  // Looks the mapping up again under write access rather than keeping the node create()
-  // found: the node lies in the block the tree was on then, which another thread may
-  // since have moved the tree off and unmapped.
+  // A replacement installed since the lookup must survive deletion of the old file.
   void removeMapping(const HookContext::Ptr& context, bool directory = false)
   {
-    bool addToDelete     = false;
+    auto& vfs            = context->vfs();
     bool dontAddToDelete = false;
-
-    // We need to track deleted files even if they were not rerouted (i.e. files deleted
-    // from the real folder which there is a virtualized mapped folder on top of it).
-    // Since we don't want to add, *every* file which is deleted we check this:
-    bool found = wasRerouted();
-    if (!found) {
-      FindCreateTarget visitor;
-      RedirectionTree::VisitorFunction visitorWrapper =
-          [&](const RedirectionTree::NodePtrT& node) {
-            visitor(node);
-          };
-      context->redirectionTable()->visitPath(m_RealPath, visitorWrapper);
-      if (visitor.target.get())
-        found = true;
-    }
-    if (found)
-      addToDelete = true;
-
+    bool addToDelete     = false;
     if (wasRerouted()) {
-      // only the mapping this reroute followed, not one another thread put in its place
-      const auto node   = context->redirectionTable()->findNode(fs::path(m_RealPath));
-      const auto target = mappedTargetOf(node);
-      const auto mappedPath =
-          target ? shared::DosPath::fromFullPath(*target) : std::nullopt;
-      if (mappedPath && mappedPath->str() == m_ReroutedPath->str())
-        node->removeFromTree();
-      else
-        spdlog::get("usvfs")->warn("Node not removed: {}",
-                                   shared::string_cast<std::string>(plainFileName()));
-
+      addToDelete = vfs.removeMapping(m_RealPath, m_ReroutedPath->str());
       if (!directory) {
         // check if this file was the last file inside a "fake" directory then remove it
         // and possibly also its fake empty parent folders:
@@ -311,10 +273,11 @@ public:
             break;
         }
       }
+    } else {
+      addToDelete = vfs.resolveCreateTarget(m_RealPath).has_value();
     }
     if (addToDelete && !dontAddToDelete) {
-      k32DeleteTracker.insert(m_RealPath,
-                              m_ReroutedPath ? m_ReroutedPath->str() : m_RealPath);
+      vfs.addTombstone(m_RealPath, m_ReroutedPath ? m_ReroutedPath->str() : m_RealPath);
     }
   }
 
@@ -372,9 +335,9 @@ public:
       return false;
     }
 
-    auto lookupParent =
-        context->redirectionTable()->findNode(originalPath.parent_path());
-    if (!lookupParent.get() || lookupParent->data().linkTarget.empty()) {
+    const auto lookupParent =
+        context->vfs().findNode(originalPath.parent_path().native());
+    if (!lookupParent || lookupParent->target.empty()) {
       if (!addDirectoryMapping(context, originalPath.parent_path(),
                                reroutedPath.parent_path())) {
         spdlog::get("hooks")->error("RerouteW::addDirectoryMapping failed: {}, {}",
@@ -388,19 +351,12 @@ public:
       }
     }
 
-    std::string reroutedU8 = shared::string_cast<std::string>(reroutedPath.wstring(),
-                                                              shared::CodePage::UTF8);
-    if (reroutedU8.empty() || reroutedU8[reroutedU8.size() - 1] != '\\')
-      reroutedU8 += "\\";
-
-    spdlog::get("hooks")->info("mapping directory in vfs: {}, {}",
-                               shared::string_cast<std::string>(originalPath.wstring(),
-                                                                shared::CodePage::UTF8),
-                               reroutedU8.c_str());
-
-    context->redirectionTable().addDirectory(
-        originalPath, RedirectionDataLocal(reroutedU8),
-        shared::FLAG_DIRECTORY | shared::FLAG_CREATETARGET);
+    auto target = reroutedPath.wstring();
+    if (target.back() != L'\\') {
+      target.push_back(L'\\');
+    }
+    context->vfs().addDirectory(originalPath.native(), target,
+                                shared::VFS_FLAG_CREATETARGET);
 
     fs::directory_iterator end_itr;
 
@@ -410,17 +366,9 @@ public:
          itr != end_itr; ++itr) {
       // If it's not a directory, add it to the VFS, if it is recurse into it
       if (is_regular_file(itr->path())) {
-        std::string fileReroutedU8 = shared::string_cast<std::string>(
-            (reroutedPath / itr->path().filename()).wstring(), shared::CodePage::UTF8);
-        spdlog::get("hooks")->info(
-            "mapping file in vfs: {}, {}",
-            shared::string_cast<std::string>(
-                (originalPath / itr->path().filename()).wstring(),
-                shared::CodePage::UTF8),
-            fileReroutedU8.c_str());
-        context->redirectionTable().addFile(
-            fs::path(originalPath / itr->path().filename()),
-            RedirectionDataLocal(fileReroutedU8));
+        const auto name = itr->path().filename();
+        context->vfs().addFile((originalPath / name).native(),
+                               (reroutedPath / name).native());
       } else {
         addDirectoryMapping(context, originalPath / itr->path().filename(),
                             reroutedPath / itr->path().filename());
@@ -482,20 +430,19 @@ public:
     }
     result.m_RealPath = treeKeyOf(*path);
 
-    std::wstring target = k32DeleteTracker.lookup(result.m_RealPath);
-    if (!target.empty()) {
-      spdlog::get("hooks")->info("Rerouting file open to location of deleted file: {}",
-                                 shared::string_cast<std::string>(target));
-      result.rerouteTo(target);
+    const auto& vfs = context->vfs();
+    if (const auto deleted = vfs.findTombstone(
+            result.m_RealPath, shared::VfsNamespace::TombstoneUse::Recreate)) {
+      result.rerouteTo(*deleted);
       result.m_NewReroute = result.wasRerouted();
-      return result;
-    }
-
-    const RedirectionTreeContainer& table =
-        inverse ? context->inverseTable() : context->redirectionTable();
-    if (const auto mappedTarget =
-            mappedTargetOf(table->findNode(fs::path(result.m_RealPath)))) {
-      result.rerouteTo(*mappedTarget);
+    } else if (inverse) {
+      if (const auto target = vfs.findInverse(result.m_RealPath)) {
+        result.rerouteTo(*target);
+      }
+    } else if (const auto node = vfs.findNode(result.m_RealPath);
+               node && !(node->flags & shared::VFS_FLAG_DUMMY) &&
+               !node->target.empty()) {
+      result.rerouteTo(node->target);
     }
     return result;
   }
@@ -515,30 +462,16 @@ public:
     }
     result.m_RealPath = treeKeyOf(*path);
 
-    std::wstring target = k32DeleteTracker.lookup(result.m_RealPath);
-    if (!target.empty()) {
-      spdlog::get("hooks")->info(
-          "Rerouting file creation to original location of deleted file: {}",
-          shared::string_cast<std::string>(target));
-    } else {
-      FindCreateTarget visitor;
-      RedirectionTree::VisitorFunction visitorWrapper =
-          [&](const RedirectionTree::NodePtrT& node) {
-            visitor(node);
-          };
-      const fs::path lookupPath(result.m_RealPath);
-      context->redirectionTable()->visitPath(lookupPath, visitorWrapper);
-      if (!visitor.target.get()) {
-        return result;
-      }
-      // the visitor has found the last (deepest in the directory hierarchy)
-      // create-target
-      fs::path relativePath = shared::make_relative(visitor.target->path(), lookupPath);
-      target = (fs::path(visitor.target->data().linkTarget.c_str()) / relativePath)
-                   .wstring();
+    const auto& vfs = context->vfs();
+    auto target     = vfs.findTombstone(result.m_RealPath,
+                                        shared::VfsNamespace::TombstoneUse::Recreate);
+    if (!target) {
+      target = vfs.resolveCreateTarget(result.m_RealPath);
     }
-
-    result.rerouteTo(target);
+    if (!target) {
+      return result;
+    }
+    result.rerouteTo(*target);
     if (!result.wasRerouted()) {
       return result;
     }
@@ -549,7 +482,8 @@ public:
             fs::path(result.m_ReroutedPath->str()).parent_path(), securityAttributes);
       } catch (const std::exception& e) {
         spdlog::get("hooks")->error("failed to create {}: {}",
-                                    shared::string_cast<std::string>(target), e.what());
+                                    shared::string_cast<std::string>(*target),
+                                    e.what());
       }
     }
     result.m_NewReroute = true;
@@ -611,24 +545,6 @@ private:
     return path;
   }
 
-  // Where a node of a redirection tree leads: its link target, or the node itself for a
-  // directory without one. Nothing for a missing node or one that maps nothing.
-  static std::optional<std::wstring>
-  mappedTargetOf(const RedirectionTree::NodePtrT& node)
-  {
-    if (!node.get()) {
-      return std::nullopt;
-    }
-    if (!node->data().linkTarget.empty()) {
-      return shared::string_cast<std::wstring>(node->data().linkTarget.c_str(),
-                                               shared::CodePage::UTF8);
-    }
-    if (node->isDirectory()) {
-      return node->path().wstring();
-    }
-    return std::nullopt;
-  }
-
   // reroutes to `target`, a path usvfs holds itself
   void rerouteTo(const std::wstring& target)
   {
@@ -641,17 +557,6 @@ private:
     m_Buffer      = m_ReroutedPath->win32Path();
     m_HasFileName = true;
   }
-
-  struct FindCreateTarget
-  {
-    RedirectionTree::NodePtrT target;
-    void operator()(RedirectionTree::NodePtrT node)
-    {
-      if (node->hasFlag(shared::FLAG_CREATETARGET)) {
-        target = node;
-      }
-    }
-  };
 };
 
 class CreateRerouter

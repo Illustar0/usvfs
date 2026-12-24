@@ -1,0 +1,138 @@
+// Userspace Virtual Filesystem
+//
+// Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+//
+// This file is part of usvfs.
+//
+// usvfs is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// usvfs is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with usvfs. If not, see <http://www.gnu.org/licenses/>.
+
+#include <gtest/gtest.h>
+#include <vfs_namespace.h>
+
+namespace
+{
+using usvfs::shared::VFS_FLAG_CREATETARGET;
+using usvfs::shared::VfsNamespace;
+
+class VfsNamespaceTest : public testing::Test
+{
+protected:
+  const std::string instance =
+      "usvfs_namespace_" + std::to_string(::GetCurrentProcessId());
+  VfsNamespace host = VfsNamespace::createHost(instance);
+
+  VfsNamespace attach()
+  {
+    return VfsNamespace::openAttached(instance, host.ensurePublished().generation);
+  }
+};
+
+TEST_F(VfsNamespaceTest, EarlyAttachmentCannotSeeStagedFiles)
+{
+  auto early = VfsNamespace::openAttached(instance, 0);
+  ASSERT_TRUE(early.addFile(L"early", L"before publication"));
+  EXPECT_TRUE(early.findNode(L"early"));
+  ASSERT_TRUE(host.addFile(L"staged", L"target"));
+  EXPECT_TRUE(host.findNode(L"staged"));
+  EXPECT_FALSE(early.findNode(L"staged"));
+}
+
+TEST_F(VfsNamespaceTest, RepeatedPublicationKeepsTheSameGeneration)
+{
+  ASSERT_TRUE(host.addFile(L"file", L"target"));
+  ASSERT_EQ(1u, host.ensurePublished().generation);
+  EXPECT_EQ(1u, host.ensurePublished().generation);
+}
+
+TEST_F(VfsNamespaceTest, ReaderListsAllStagedChildrenIgnoringDirectoryCase)
+{
+  ASSERT_TRUE(host.addDirectory(L"C:/temp", L"D:/Output"));
+  for (wchar_t first = L'a'; first <= L'z'; ++first) {
+    for (wchar_t second = L'a'; second <= L'z'; ++second) {
+      ASSERT_TRUE(host.addChildFile(L"C:/temp", std::wstring{first, second}, L"gaga"));
+    }
+  }
+  auto reader        = attach();
+  const auto entries = reader.listDirectoryChildren(L"c:/TEMP");
+  ASSERT_TRUE(entries);
+  EXPECT_EQ(26u * 26u, entries->size());
+  for (const auto path : {L"C:/temp/aa", L"C:/temp/az"}) {
+    const auto node = reader.findNode(path);
+    ASSERT_TRUE(node);
+    EXPECT_EQ(L"gaga", node->target);
+  }
+}
+
+TEST_F(VfsNamespaceTest, OnlyTheDeletingHostRecreatesAtTheOriginalTarget)
+{
+  ASSERT_TRUE(host.addDirectory(L"C:/temp", L"D:\\Output", VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(host.addTombstone(L"C:/temp/deleted", L"D:\\deleted"));
+  auto reader             = attach();
+  constexpr auto recreate = VfsNamespace::TombstoneUse::Recreate;
+  EXPECT_EQ(L"D:\\deleted", reader.findTombstone(L"c:/TEMP/DELETED"));
+  EXPECT_EQ(L"D:\\deleted", host.findTombstone(L"C:/temp/deleted", recreate));
+  EXPECT_FALSE(reader.findTombstone(L"C:/temp/deleted", recreate));
+  EXPECT_EQ(L"D:\\Output\\deleted", reader.resolveCreateTarget(L"C:/temp/deleted"));
+  EXPECT_EQ(L"D:\\Output\\new", reader.resolveCreateTarget(L"C:/temp/new"));
+}
+
+TEST_F(VfsNamespaceTest, ReaderSeesTombstonesAddedAfterPublication)
+{
+  auto reader = attach();
+  ASSERT_TRUE(host.addTombstone(L"C:/temp/from_host", L"D:\\from_host"));
+  EXPECT_EQ(L"D:\\from_host", reader.findTombstone(L"c:/TEMP/FROM_HOST"));
+}
+
+TEST_F(VfsNamespaceTest, ReplacementClearsTheReadersTombstone)
+{
+  ASSERT_TRUE(host.addFile(L"C:/temp/aa", L"gaga"));
+  auto reader = attach();
+  EXPECT_FALSE(reader.removeMapping(L"C:/temp/aa", L"other"));
+  ASSERT_TRUE(reader.removeMapping(L"C:/temp/aa", L"GAGA"));
+  ASSERT_TRUE(reader.addTombstone(L"C:/temp/aa", L"D:\\gaga"));
+  EXPECT_FALSE(host.findNode(L"C:/temp/aa"));
+  EXPECT_EQ(L"D:\\gaga", host.findTombstone(LR"(c:\TEMP\AA)"));
+  ASSERT_TRUE(host.addFile(L"C:/temp/AA", L"replacement"));
+  EXPECT_FALSE(reader.findTombstone(L"C:/temp/aa"));
+  const auto replacement = reader.findNode(L"c:/temp/aa");
+  ASSERT_TRUE(replacement);
+  EXPECT_EQ(L"replacement", replacement->target);
+}
+
+TEST_F(VfsNamespaceTest, ClearingHostLeavesPreviousReadersOnTheirGeneration)
+{
+  ASSERT_TRUE(host.addFile(L"C:/temp/aa", L"first"));
+  ASSERT_TRUE(host.addTombstone(L"C:/temp/deleted", L"D:\\deleted"));
+  auto reader = attach();
+  host.clear();
+  EXPECT_FALSE(host.findNode(L"C:/temp/aa"));
+  EXPECT_FALSE(host.findTombstone(L"C:/temp/deleted"));
+  ASSERT_TRUE(host.addFile(L"C:/next", L"second"));
+  ASSERT_EQ(2u, host.ensurePublished().generation);
+  auto fresh = attach();
+  EXPECT_TRUE(fresh.findNode(L"C:/next"));
+  EXPECT_FALSE(fresh.findTombstone(L"C:/temp/deleted"));
+  EXPECT_FALSE(fresh.findNode(L"C:/temp/aa"));
+  EXPECT_TRUE(reader.findNode(L"C:/temp/aa"));
+}
+
+TEST_F(VfsNamespaceTest, AttachedReaderResolvesNewChildCreateTarget)
+{
+  ASSERT_TRUE(host.addFile(L"C:/next", L"second"));
+  auto reader = attach();
+  ASSERT_TRUE(
+      host.addChildDirectory(L"C:", L"Extra", L"D:\\Extra", VFS_FLAG_CREATETARGET));
+  EXPECT_EQ(L"D:\\Extra\\New", reader.resolveCreateTarget(L"C:/extra/New"));
+}
+}  // namespace
