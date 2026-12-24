@@ -106,6 +106,7 @@ namespace
     bool valid(uint32_t capacity) const noexcept
     {
       return end >= headerBytes && end <= capacity && end % 4 == 0 &&
+             (sequence == 0) == (end == headerBytes) &&
              sequence <= (end - headerBytes) / sizeof(DeltaRecordHeader);
     }
   };
@@ -210,42 +211,18 @@ struct DeltaShm::State
           std::construct_at(reinterpret_cast<DeltaLogHeader*>(root.view.get()));
       initial->baseGeneration = expectedGeneration;
       initial->capacityBytes  = createBytes;
-      initial->committedEnd.store(headerBytes, std::memory_order_release);
+      initial->committedState.store(Position{headerBytes, 0}.packed(),
+                                    std::memory_order_release);
     }
-    const auto& info     = header();
-    const auto published = position();
-    generation           = info.baseGeneration;
-    capacity             = info.capacityBytes;
+    const auto& info = header();
+    const auto published =
+        Position::unpack(info.committedState.load(std::memory_order_acquire));
+    generation = info.baseGeneration;
+    capacity   = info.capacityBytes;
     return info.magic == 0x31445655 && info.windowSize == windowBytes &&
            (!expectedGeneration || expectedGeneration == generation) &&
            capacity <= DeltaLogHeader::maxCapacity && capacity % windowBytes == 0 &&
            published.valid(capacity);
-  }
-
-  Position position() const
-  {
-    const auto sequence = header().committedSeq.load(std::memory_order_acquire);
-    return {header().committedEnd.load(std::memory_order_acquire), sequence};
-  }
-
-  bool recover()
-  {
-    const auto limit = position();
-    if (limit.end < headerBytes || limit.end > capacity)
-      return false;
-    Window scan;
-    Position cursor{headerBytes, 0};
-    while (cursor.end < limit.end) {
-      const auto record = readNext(scan, cursor, limit);
-      if (!record)
-        return false;
-      cursor.end += static_cast<uint32_t>(recordSize(record->header));
-      ++cursor.sequence;
-    }
-    if (cursor.sequence < limit.sequence || cursor.sequence - limit.sequence > 1)
-      return false;
-    header().committedSeq.store(cursor.sequence, std::memory_order_release);
-    return true;
   }
 
   std::byte* at(Window& window, uint32_t offset, bool write) const
@@ -334,7 +311,9 @@ std::optional<DeltaShm> DeltaShm::openReadWrite(const wchar_t* prefix,
 
 uint64_t DeltaShm::committedSeq() const noexcept
 {
-  return m_state->header().committedSeq.load(std::memory_order_acquire);
+  return Position::unpack(
+             m_state->header().committedState.load(std::memory_order_acquire))
+      .sequence;
 }
 
 bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view target,
@@ -353,9 +332,11 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
     return false;
   }
   const WriterLock lock(m_state->mutex);
-  if (!lock.acquired() || (lock.result == WAIT_ABANDONED && !m_state->recover()))
+  if (!lock.acquired())
     return false;
-  auto position = m_state->position();
+
+  auto& published = m_state->header().committedState;
+  auto position   = Position::unpack(published.load(std::memory_order_acquire));
   if (!position.valid(m_state->capacity))
     return false;
   const auto size      = static_cast<uint32_t>(recordSize(header));
@@ -384,9 +365,10 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
     }
   }
   std::memset(output + used, 0, size - used);
-  m_state->header().committedEnd.store(position.end + size, std::memory_order_release);
-  m_state->header().committedSeq.store(position.sequence + 1,
-                                       std::memory_order_release);
+  // Even after WAIT_ABANDONED only this prefix is visible. A successor can
+  // overwrite any unfinished padding or record without scanning the log.
+  published.store(Position{position.end + size, position.sequence + 1}.packed(),
+                  std::memory_order_release);
   return true;
 }
 
@@ -635,11 +617,13 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
   if (base && base->header().generation != state.log->generation) {
     return false;
   }
-  if (localSeq() == state.log->header().committedSeq.load(std::memory_order_acquire)) {
+  const auto& published = state.log->header().committedState;
+  if (state.position.load(std::memory_order_acquire) ==
+      published.load(std::memory_order_acquire)) {
     return true;
   }
   std::unique_lock lock(state.mutex);
-  const auto limit = state.log->position();
+  const auto limit = Position::unpack(published.load(std::memory_order_acquire));
   auto cursor      = Position::unpack(state.position.load(std::memory_order_relaxed));
   if (!limit.valid(state.log->capacity) || cursor.sequence > limit.sequence ||
       cursor.end > limit.end)
@@ -650,12 +634,12 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
       return false;
     cursor.end += static_cast<uint32_t>(recordSize(record->header));
     ++cursor.sequence;
-    if (cursor.sequence < limit.sequence && cursor.end == limit.end)
+    if ((cursor.sequence == limit.sequence) != (cursor.end == limit.end))
       return false;
     state.apply(*record, base);
     state.position.store(cursor.packed(), std::memory_order_release);
   }
-  return true;
+  return cursor.end == limit.end;
 }
 
 std::optional<DecodedChildEntry>

@@ -145,73 +145,39 @@ TEST(DeltaShmTest, RejectsPublishedOffsetIntoAnUncommittedWindow)
   auto section = Win32SharedMapping::openReadWrite(prefix.c_str());
   ASSERT_TRUE(section);
   auto* header = reinterpret_cast<DeltaLogHeader*>(section->writableData());
-  header->committedEnd.store(windowBytes + 8);
-  header->committedSeq.store(9);
+  header->committedState.store((uint64_t{9} << 32) | (windowBytes + 8));
   EXPECT_FALSE(view.replay());
   EXPECT_EQ(8u, view.localSeq());
   EXPECT_TRUE(view.findNode(L"A"));
 }
 
-TEST(DeltaShmTest, AbandonedWriterOverwritesUncommittedTailAndRepairsPublicationGap)
+TEST(DeltaShmTest, AbandonedWriterLeavesUnpublishedBytesInvisible)
 {
   const auto prefix = deltaName();
   auto writer       = DeltaShm::create(prefix.c_str(), 5, 2 * windowBytes);
-  auto reader       = DeltaShm::openReadOnly(prefix.c_str());
   auto section      = Win32SharedMapping::openReadWrite(prefix.c_str());
   ASSERT_TRUE(writer);
-  ASSERT_TRUE(reader);
   ASSERT_TRUE(section);
   ASSERT_TRUE(writer->append(DeltaOp::UpsertFile, L"before", L"one"));
-  MaterializedDelta overlay(*reader);
-  ASSERT_TRUE(overlay.replay());
-  auto* header       = reinterpret_cast<DeltaLogHeader*>(section->writableData());
-  const auto abandon = [&](bool publishBytes) {
-    const auto mutex = ::OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE,
-                                    (prefix + L"_mtx").c_str());
-    ASSERT_NE(nullptr, mutex);
-    DWORD wait = WAIT_FAILED;
-    std::thread worker([&] {
-      wait = ::WaitForSingleObject(mutex, 5000);
-      if (wait != WAIT_OBJECT_0) {
-        return;
-      }
-      const auto offset = header->committedEnd.load();
-      auto* tail        = section->writableData() + offset;
-      if (publishBytes) {
-        const DeltaRecordHeader clear{DeltaOp::ClearAll, 0, 1, 0, 0, 0};
-        std::memcpy(tail, &clear, sizeof(clear));
-        header->committedEnd.store(offset + sizeof(clear), std::memory_order_release);
-      } else {
-        std::memset(tail, 0xff, 16);
-      }
-      // Deliberately exit while owning the mutex, as a crashed writer would.
-    });
-    worker.join();
-    ::CloseHandle(mutex);
-    ASSERT_EQ(WAIT_OBJECT_0, wait);
-  };
-
-  ASSERT_NO_FATAL_FAILURE(abandon(false));
-  EXPECT_TRUE(overlay.replay());
-  EXPECT_EQ(1u, overlay.localSeq());
+  auto* header = reinterpret_cast<DeltaLogHeader*>(section->writableData());
+  const auto mutex =
+      ::OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (prefix + L"_mtx").c_str());
+  ASSERT_NE(nullptr, mutex);
+  std::thread worker([&] {
+    ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(mutex, 5000));
+    const auto end = static_cast<uint32_t>(header->committedState.load());
+    std::memset(section->writableData() + end, 0xff, 16);
+  });
+  worker.join();
+  ::CloseHandle(mutex);
+  MaterializedDelta view(*writer);
+  ASSERT_TRUE(view.replay());
+  EXPECT_EQ(1u, view.localSeq());
   ASSERT_TRUE(writer->append(DeltaOp::UpsertFile, L"after", L"two"));
-  ASSERT_TRUE(overlay.replay());
-  EXPECT_EQ(2u, overlay.localSeq());
-  EXPECT_TRUE(overlay.findNode(L"before"));
-  const auto after = overlay.findNode(L"after");
-  ASSERT_TRUE(after);
-  EXPECT_EQ(L"two", after->target);
-
-  ASSERT_NO_FATAL_FAILURE(abandon(true));
-  MaterializedDelta delayed(*reader);
-  ASSERT_TRUE(delayed.replay());
-  EXPECT_EQ(2u, delayed.localSeq());
-  EXPECT_TRUE(delayed.findNode(L"before"));
-  ASSERT_TRUE(writer->append(DeltaOp::UpsertFile, L"last", L"three"));
-  ASSERT_TRUE(overlay.replay());
-  EXPECT_EQ(4u, overlay.localSeq());
-  EXPECT_FALSE(overlay.findNode(L"after"));
-  EXPECT_TRUE(overlay.findNode(L"last"));
+  ASSERT_TRUE(view.replay());
+  EXPECT_EQ(2u, view.localSeq());
+  EXPECT_TRUE(view.findNode(L"before"));
+  EXPECT_TRUE(view.findNode(L"after"));
 }
 
 TEST(DeltaShmTest, IndependentCursorsReplayOnlyNewCommits)
@@ -496,7 +462,7 @@ TEST(DeltaShmTest, RejectsCorruptRecordsWithoutAdvancingPastTheLastValidEntry)
   ASSERT_TRUE(section);
   auto* header = reinterpret_cast<DeltaLogHeader*>(section->writableData());
   ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"ok", L"first"));
-  const auto offset = header->committedEnd.load();
+  const auto offset = static_cast<uint32_t>(header->committedState.load());
   ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"next", L"second"));
   auto* record = reinterpret_cast<DeltaRecordHeader*>(section->writableData() + offset);
   const auto original = *record;
@@ -525,15 +491,31 @@ TEST(DeltaShmTest, RejectsCorruptRecordsWithoutAdvancingPastTheLastValidEntry)
   reject("nonzero reserved bits", [](auto& entry) {
     entry.reserved = 1;
   });
-  *record = original;
-  header->committedEnd.store(offset + 4);
+}
+
+TEST(DeltaShmTest, RejectsTruncatedAndOutOfRangePublicationStates)
+{
+  const auto prefix = deltaName();
+  auto log          = DeltaShm::create(prefix.c_str(), 7, 4 * windowBytes);
+  ASSERT_TRUE(log);
+  auto section = Win32SharedMapping::openReadWrite(prefix.c_str());
+  ASSERT_TRUE(section);
+  auto* header = reinterpret_cast<DeltaLogHeader*>(section->writableData());
+  ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"ok", L"first"));
+  const auto offset = static_cast<uint32_t>(header->committedState.load());
+  ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"next", L"second"));
+  const auto validState = header->committedState.load();
+  header->committedState.store((uint64_t{2} << 32) | (offset + 4));
   MaterializedDelta truncated(*log);
   EXPECT_FALSE(truncated.replay());
   EXPECT_EQ(1u, truncated.localSeq());
-  header->committedEnd.store(UINT32_MAX);
+  header->committedState.store(UINT64_MAX);
   EXPECT_FALSE(DeltaShm::openReadOnly(prefix.c_str()));
   EXPECT_FALSE(log->append(DeltaOp::ClearAll));
-  header->committedEnd.store(offset);
+  header->committedState.store((uint64_t{1} << 32) | (offset + 4));
+  EXPECT_FALSE(MaterializedDelta(*log).replay());
+  header->committedState.store(validState);
+  ASSERT_TRUE(DeltaShm::openReadOnly(prefix.c_str()));
   header->capacityBytes = UINT32_MAX;
   EXPECT_FALSE(DeltaShm::openReadOnly(prefix.c_str()));
 }
