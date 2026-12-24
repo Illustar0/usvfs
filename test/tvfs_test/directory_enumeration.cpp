@@ -1490,6 +1490,52 @@ protected:
   }
 };
 
+class LocalAdminShareListingTest : public MixedSourceListingTest,
+                                   public testing::WithParamInterface<const wchar_t*>
+{
+protected:
+  void expectListing(const test::path& path, const std::vector<std::wstring>& expected)
+  {
+    const auto target = source / L"entry_source.txt";
+    ASSERT_TRUE(std::ofstream(target).good());
+    ASSERT_TRUE(context->vfs().addDirectory(path.native(), source.native() + L"\\"));
+    ASSERT_TRUE(context->vfs().addFile((path / L"entry_virtual.txt").native(),
+                                       target.native()));
+
+    const auto unc      = std::format(LR"(UNC\{}\{}${})", GetParam(), path.native()[0],
+                                      path.native().substr(2));
+    const HANDLE handle = openHookedDirectory(unc);
+    ASSERT_NE(INVALID_HANDLE_VALUE, handle);
+    directory.reset(handle);
+
+    std::vector<std::wstring> names;
+    for (size_t index = 0; index < expected.size(); ++index) {
+      ASSERT_EQ(STATUS_SUCCESS, next());
+      const auto* record = reinterpret_cast<const FILE_DIRECTORY_INFORMATION*>(buffer);
+      names.emplace_back(record->FileName, record->FileNameLength / sizeof(WCHAR));
+    }
+    EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+    std::ranges::sort(names);
+    EXPECT_EQ(expected, names);
+  }
+};
+
+TEST_P(LocalAdminShareListingTest, PureVirtualDirectoryListsOnlyMappedNames)
+{
+  const auto path = test::path(LR"(X:\)") / temporary.root.filename();
+  ASSERT_NO_FATAL_FAILURE(expectListing(path, {L"entry_virtual.txt"}));
+}
+
+TEST_P(LocalAdminShareListingTest, MergesPhysicalAndMappedChildrenOnTheLocalDrive)
+{
+  ASSERT_TRUE(std::ofstream(data / L"entry_disk.txt").good());
+  ASSERT_NO_FATAL_FAILURE(
+      expectListing(data, {L"entry_disk.txt", L"entry_virtual.txt"}));
+}
+
+INSTANTIATE_TEST_SUITE_P(Loopback, LocalAdminShareListingTest,
+                         testing::Values(L"localhost", L"127.0.0.1"));
+
 TEST_F(MixedSourceListingTest, NtQueryDirectoryFileKeepsMixedSourceOrderAndMetadata)
 {
   const auto deep = temporary.root / std::wstring(150, L'a') / std::wstring(140, L'b');

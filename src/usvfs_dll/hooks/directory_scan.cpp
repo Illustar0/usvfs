@@ -1063,16 +1063,19 @@ struct TreeDirectorySnapshot
 // Returns the path of a directory in the redirection tree for the NT path the hooks
 // track, or nothing for one that names no path the tree holds, such as a name relative
 // to a handle the hooks do not track.
-std::optional<std::wstring> treePathOf(const UnicodeString& dirName)
+std::optional<ush::DosPath> treePathOf(const UnicodeString& dirName)
 {
   // fix directory name. I'd love to know why microsoft sometimes uses "\??\" vs
   // "\\?\"
   const std::wstring_view dirNameW(static_cast<LPCWSTR>(dirName), dirName.size());
-  const auto dirPath =
+  auto dirPath =
       dirNameW.starts_with(LR"(\\?\)")
           ? ush::DosPath::fromNt(LR"(\??\)" + std::wstring(dirNameW.substr(4)))
           : ush::DosPath::fromNt(dirNameW);
-  return dirPath ? std::optional(usvfs::treeKeyOf(*dirPath)) : std::nullopt;
+  if (dirPath && dirPath->isUnc()) {
+    return dirPath->localDrivePath();
+  }
+  return dirPath;
 }
 
 // Returns whether the redirection tree holds a directory, which takes the hook context.
@@ -1080,20 +1083,20 @@ bool isInRedirectionTree(const UnicodeString& dirName)
 {
   using usvfs::HookContext;
   const auto treePath = treePathOf(dirName);
-  return treePath && READ_CONTEXT()->vfs().findNode(*treePath).has_value();
+  if (!treePath) {
+    return false;
+  }
+  const auto key = usvfs::treeKeyOf(*treePath);
+  return READ_CONTEXT()->vfs().findNode(key).has_value();
 }
 
 // Only mapped children participate in virtual matching. Physical entries for
 // dummy parents still come from the regular directory scan.
-std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& dirName)
+std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const ush::DosPath& treePath)
 {
-  const auto treePath = treePathOf(dirName);
-  if (!treePath) {
-    return std::nullopt;
-  }
-
   using usvfs::HookContext;
-  auto entries = READ_CONTEXT()->vfs().listDirectoryChildren(*treePath);
+  const auto key = usvfs::treeKeyOf(treePath);
+  auto entries   = READ_CONTEXT()->vfs().listDirectoryChildren(key);
   if (!entries) {
     return std::nullopt;
   }
@@ -1171,12 +1174,12 @@ bool holdsNothingOnDisk(NTSTATUS openStatus)
 // not list the directory, which only a read of it reports like ntdll does, or where
 // the directory cannot be opened otherwise. It is the physical directory then, unless
 // the NtOpenFile hook opened it, which reroutes every directory the tree maps.
-RegularSource openRegularSource(HANDLE callerHandle, const UnicodeString& virtualPath)
+RegularSource openRegularSource(HANDLE callerHandle, const ush::DosPath& virtualPath)
 {
   if (!canListDirectory(callerHandle)) {
     return {OwnedHandle(), false};
   }
-  OpenedDirectory directory = openScanDirectory(static_cast<LPCWSTR>(virtualPath));
+  OpenedDirectory directory = openScanDirectory(virtualPath.ntPath());
   const bool isDotsOnly =
       !directory.handle.isValid() && holdsNothingOnDisk(directory.status);
   // a directory on disk that cannot be opened, as an ACL or a sharing mode may keep it
@@ -1186,7 +1189,7 @@ RegularSource openRegularSource(HANDLE callerHandle, const UnicodeString& virtua
     spdlog::get("hooks")->warn(
         "failed to open {0} to list its entries on disk, listing handle {1:#x} "
         "instead: {2:#x}",
-        virtualPath, reinterpret_cast<std::uintptr_t>(callerHandle),
+        virtualPath.str(), reinterpret_cast<std::uintptr_t>(callerHandle),
         static_cast<uint32_t>(directory.status));
   }
   return {std::move(directory.handle), isDotsOnly};
@@ -1239,8 +1242,11 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
 {
   // the path the caller opened, before the open hook rerouted it
   const UnicodeString virtualPath = ntdllHandleTracker.lookup(query.handle);
-  const std::optional<TreeDirectorySnapshot> snapshot =
-      snapshotTreeDirectory(virtualPath);
+  const auto treePath             = treePathOf(virtualPath);
+  if (!treePath) {
+    return;
+  }
+  const auto snapshot = snapshotTreeDirectory(*treePath);
   // The open hook reroutes only a directory in the tree, so the caller's handle of any
   // other is the physical directory, which has no virtual entries to add. Checked
   // before the handle, so that the scan of such a directory, as most are, makes no
@@ -1258,7 +1264,7 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
   }
   m_isPassthrough = false;
 
-  RegularSource regularSource = openRegularSource(query.handle, virtualPath);
+  RegularSource regularSource             = openRegularSource(query.handle, *treePath);
   const std::vector<VirtualMatch> matches = gatherVirtualEntries(*snapshot, m_pattern);
 
   // logged once per scan, with the handle that the later lines of the scan name
