@@ -22,6 +22,7 @@
 
 #include <dos_path.h>
 #include <loghelpers.h>
+#include <nt_case.h>
 #include <stringcast.h>
 #include <stringutils.h>
 #include <unicodestring.h>
@@ -54,42 +55,7 @@ public:
   bool contains(std::wstring_view name) const { return m_names.contains(name); }
 
 private:
-  // Folds ASCII, which most names are made of, without the call to
-  // RtlUpcaseUnicodeChar, which folds it the same.
-  static WCHAR fold(WCHAR c)
-  {
-    if (c >= 0x80) {
-      return RtlUpcaseUnicodeChar(c);
-    }
-    return c >= L'a' && c <= L'z' ? static_cast<WCHAR>(c - (L'a' - L'A')) : c;
-  }
-
-  // FNV-1a over the folded code units
-  struct FoldedHash
-  {
-    using is_transparent = void;
-
-    size_t operator()(std::wstring_view name) const
-    {
-      std::uint64_t hash = 0xcbf29ce484222325;
-      for (const WCHAR c : name) {
-        hash = (hash ^ fold(c)) * 0x100000001b3;
-      }
-      return static_cast<size_t>(hash);
-    }
-  };
-
-  struct FoldedEqual
-  {
-    using is_transparent = void;
-
-    bool operator()(std::wstring_view lhs, std::wstring_view rhs) const
-    {
-      return std::ranges::equal(lhs, rhs, {}, fold, fold);
-    }
-  };
-
-  std::unordered_set<std::wstring, FoldedHash, FoldedEqual> m_names;
+  std::unordered_set<std::wstring, ush::NtCiHash, ush::NtCiEqual> m_names;
 };
 
 // Marks the calling thread as doing I/O of the scan itself while it lives: the
