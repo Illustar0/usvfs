@@ -292,6 +292,45 @@ TEST(VfsTreeBaseTest, FindsEveryChildAndInverseAcrossMultiplePages)
   }
 }
 
+TEST(VfsTreeBaseTest, PreservesTargetSpellingForMatchingRenamedAndCaseDistinctFiles)
+{
+  StagingTree tree;
+  ASSERT_TRUE(tree.addFile(L"Mix.esp", LR"(\\server\Mods/Ä\Mix.esp)"));
+  ASSERT_TRUE(tree.addFile(L"alias", L"D:/Files/renamed"));
+  ASSERT_TRUE(tree.addFile(L"case", L"D:/Files/Case"));
+  ASSERT_TRUE(tree.addFile(L"tail", L"D:/Files/longtail"));
+  ASSERT_TRUE(tree.addDirectory(L"Folder", L"D:/Files/Folder", VFS_FLAG_CREATETARGET));
+  const auto snapshot = BaseSnapshot::compile(tree, nullptr, 1);
+  ASSERT_TRUE(snapshot);
+  const auto file = snapshot->nodeAt(snapshot->findNodeId(L"mix.ESP"));
+  ASSERT_TRUE(file);
+  EXPECT_EQ(L"Mix.esp", file->name);
+  EXPECT_EQ(LR"(\\server\Mods/Ä\Mix.esp)", file->target.copy());
+  for (const auto path : {L"alias", L"case", L"tail", L"Folder"}) {
+    const auto node = snapshot->nodeAt(snapshot->findNodeId(path));
+    ASSERT_TRUE(node);
+    SCOPED_TRACE(path);
+    EXPECT_EQ(tree.findNode(path)->target, node->target.copy());
+  }
+  EXPECT_EQ(tree.resolveCreateTarget(L"Folder/new"),
+            snapshot->resolveCreateTarget(L"Folder/new"));
+}
+
+TEST(VfsTreeBaseTest, ChecksFullTargetLengthBeforeSplittingOffFileName)
+{
+  StagingTree tree;
+  std::wstring target(UINT16_MAX - 2, L'x');
+  target += L"/Z";
+  ASSERT_TRUE(tree.addFile(L"Z", target));
+  auto snapshot = BaseSnapshot::compile(tree, nullptr, 1);
+  ASSERT_TRUE(snapshot);
+  const auto file = snapshot->nodeAt(snapshot->findNodeId(L"Z"));
+  ASSERT_TRUE(file);
+  EXPECT_EQ(target, file->target.copy());
+  ASSERT_TRUE(tree.addFile(L"Z", L"/" + target));
+  EXPECT_FALSE(BaseSnapshot::compile(tree, nullptr, 1));
+}
+
 TEST(VfsTreeBaseTest, RejectsOversizedIndividualStringsBeforeNarrowing)
 {
   StagingTree tree;
@@ -415,6 +454,12 @@ TEST(VfsTreeBaseTest, RejectsInvalidNamesLinksAndSortOrderBeforeLookup)
   });
   reject("target outside pool", [](auto nodes, auto, auto, auto) {
     nodes[2].targetCharOffset = UINT32_MAX;
+  });
+  reject("file target without a separator", [](auto nodes, auto, auto, auto) {
+    nodes[2].targetUsesName = 1;
+  });
+  reject("root target uses node name", [](auto nodes, auto, auto, auto) {
+    nodes[1].targetUsesName = 1;
   });
   reject("invalid parent", [](auto nodes, auto, auto, auto) {
     nodes[2].parentId = UINT32_MAX;

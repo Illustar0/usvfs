@@ -354,9 +354,20 @@ std::optional<BaseSnapshot> BaseSnapshot::compile(const StagingTree& staging,
       return std::nullopt;
     }
     auto& record = nodes[id];
-    if (!appendString(pool, source.name, record.nameCharOffset, record.nameCharLen) ||
-        !appendString(pool, source.target, record.targetCharOffset,
-                      record.targetCharLen)) {
+    if (source.target.size() > UINT16_MAX ||
+        !appendString(pool, source.name, record.nameCharOffset, record.nameCharLen)) {
+      return std::nullopt;
+    }
+
+    // The virtual lookup is case-insensitive, but the physical spelling is observable.
+    std::wstring_view target = source.target;
+    if (!(source.flags & VFS_FLAG_DIRECTORY) && target.size() > source.name.size() &&
+        isSeparator(target[target.size() - source.name.size() - 1]) &&
+        target.ends_with(source.name)) {
+      target.remove_suffix(source.name.size());
+      record.targetUsesName = 1;
+    }
+    if (!appendString(pool, target, record.targetCharOffset, record.targetCharLen)) {
       return std::nullopt;
     }
     record.flags                 = source.flags;
@@ -514,8 +525,17 @@ std::optional<DecodedBaseNode> BaseSnapshotView::nodeAt(uint32_t id) const noexc
   if (!name || !target) {
     return std::nullopt;
   }
+  TargetPathView path{*target};
+  if (node.targetUsesName) {
+    if (node.targetUsesName != 1 || (node.flags & VFS_FLAG_DIRECTORY) ||
+        target->empty() || !isSeparator(target->back()) || name->empty() ||
+        target->size() + name->size() > UINT16_MAX) {
+      return std::nullopt;
+    }
+    path.fileName = *name;
+  }
   return DecodedBaseNode{*name,
-                         TargetPathView{*target},
+                         path,
                          node.flags,
                          node.parentId,
                          node.firstChildIndex,

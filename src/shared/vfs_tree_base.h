@@ -97,7 +97,7 @@ struct alignas(8) BaseNode
   uint32_t nameCharOffset;
   uint16_t nameCharLen;
   VfsNodeFlags flags;
-  uint8_t reserved;
+  uint8_t targetUsesName;
   uint32_t targetCharOffset;
   uint16_t targetCharLen;
   uint16_t pad;
