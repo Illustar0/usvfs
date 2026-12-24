@@ -388,7 +388,7 @@ public:
     }
     const auto path =
         shared::DosPath::fromWin32(inPath, trackedCurrentDirectory(inPath));
-    return path ? localDrivePath(*path) : path;
+    return path ? path->localDrivePath() : path;
   }
 
   static RerouteW create(const HookContext::ConstPtr& context,
@@ -414,7 +414,7 @@ public:
     if (!interestingPath(inPath) || !callContext.active()) {
       return result;
     }
-    result.applyMapping(context->vfs(), localDrivePath(ntDosPath), false);
+    result.applyMapping(context->vfs(), ntDosPath.localDrivePath(), false);
     return result;
   }
 
@@ -511,32 +511,6 @@ private:
   explicit RerouteW(const wchar_t* inPath)
       : m_Buffer(inPath != nullptr ? inPath : L""), m_HasFileName(inPath != nullptr)
   {}
-
-  // An administrative share of this machine, "\\localhost\C$\dir", names the path on
-  // the drive the redirection tree keys it by.
-  static shared::DosPath localDrivePath(const shared::DosPath& path)
-  {
-    if (!path.isUnc()) {
-      return path;
-    }
-    const std::wstring_view text = path.str();
-    for (const std::wstring_view host : {LR"(\\localhost\)", LR"(\\127.0.0.1\)"}) {
-      if (!shared::ntCiStartsWith(text, host)) {
-        continue;
-      }
-      // "C$" followed by nothing or the path on the drive
-      const std::wstring_view share = text.substr(host.size());
-      if (share.size() < 2 || share[1] != L'$' ||
-          (share.size() > 2 && share[2] != L'\\')) {
-        continue;
-      }
-      const std::wstring drivePath =
-          std::wstring{share[0], L':', L'\\'} +
-          std::wstring(share.substr(std::min<size_t>(share.size(), 3)));
-      return shared::DosPath::fromFullPath(drivePath).value_or(path);
-    }
-    return path;
-  }
 
   void applyMapping(const shared::VfsNamespace& vfs, const shared::DosPath& path,
                     bool inverse)

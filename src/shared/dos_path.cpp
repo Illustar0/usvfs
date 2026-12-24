@@ -1,6 +1,9 @@
 #include "dos_path.h"
 
+#include "nt_case.h"
 #include "ntdll_declarations.h"
+
+#include <algorithm>
 
 namespace usvfs::shared
 {
@@ -217,6 +220,30 @@ std::wstring DosPath::verbatimWin32Path() const
 bool DosPath::isUnc() const
 {
   return m_path.starts_with(uncPrefix);
+}
+
+DosPath DosPath::localDrivePath() const
+{
+  if (!isUnc()) {
+    return *this;
+  }
+  const std::wstring_view text = m_path;
+  for (const std::wstring_view host : {LR"(\\localhost\)", LR"(\\127.0.0.1\)"}) {
+    if (!ntCiStartsWith(text, host)) {
+      continue;
+    }
+    // "C$" followed by nothing or the path on the drive
+    const std::wstring_view share = text.substr(host.size());
+    if (share.size() < 2 || share[1] != L'$' ||
+        (share.size() > 2 && share[2] != L'\\')) {
+      continue;
+    }
+    const std::wstring drivePath =
+        std::wstring{share[0], L':', L'\\'} +
+        std::wstring(share.substr(std::min<size_t>(share.size(), 3)));
+    return fromFullPath(drivePath).value_or(*this);
+  }
+  return *this;
 }
 
 std::wstring toWin32Path(std::wstring_view fullPath)

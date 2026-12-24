@@ -46,6 +46,10 @@ public:
   // Whether the normalized path names a UNC share.
   bool isUnc() const;
 
+  // An administrative share of this machine, "\\localhost\C$\dir", names the path on
+  // the drive the redirection tree keys it by.
+  DosPath localDrivePath() const;
+
   // "C:\dir" or "\\server\share\dir"
   const std::wstring& str() const { return m_path; }
 

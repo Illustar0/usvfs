@@ -69,6 +69,32 @@ TEST(DosPathTest, NormalizesUncPath)
             dosForm(DosPath::fromWin32(LR"(\\server\share\x\..\y)")));
 }
 
+TEST(DosPathTest, MapsLocalAdministrativeSharesToDrivePaths)
+{
+  const auto root = DosPath::fromWin32(LR"(\\localhost\C$)");
+  ASSERT_TRUE(root);
+  EXPECT_EQ(LR"(C:\)", root->localDrivePath().str());
+
+  const auto directory = DosPath::fromWin32(LR"(\\127.0.0.1\c$\dir)");
+  ASSERT_TRUE(directory);
+  EXPECT_EQ(LR"(c:\dir)", directory->localDrivePath().str());
+
+  const auto mixedCase = DosPath::fromNt(LR"(\??\UNC\LoCaLhOsT\D$\file.txt)");
+  ASSERT_TRUE(mixedCase);
+  EXPECT_EQ(LR"(D:\file.txt)", mixedCase->localDrivePath().str());
+}
+
+TEST(DosPathTest, LeavesDrivePathsAndOtherSharesUnchanged)
+{
+  for (const auto input : {LR"(C:\dir)", LR"(\\localhost\share)",
+                           LR"(\\localhost\C$extra)", LR"(\\otherhost\C$)"}) {
+    SCOPED_TRACE(testing::PrintToString(input));
+    const auto path = DosPath::fromWin32(input);
+    ASSERT_TRUE(path);
+    EXPECT_EQ(input, path->localDrivePath().str());
+  }
+}
+
 TEST(DosPathTest, ClassifiesDriveAndUncPathsAcrossPrefixes)
 {
   for (const auto& path :
