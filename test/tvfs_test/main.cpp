@@ -25,9 +25,11 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include <test_helpers.h>
 
+#include <barrier>
 #include <climits>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 #include <inject.h>
 #include <stringutils.h>
@@ -211,6 +213,77 @@ TEST_F(USVFSTest, GetFileAttributesHookRedirectsFile)
 
   ASSERT_EQ(::GetFileAttributesW(REAL_FILEW),
             usvfs::hook_GetFileAttributesW(VIRTUAL_FILEW));
+}
+
+class RestoreCurrentDirectory
+{
+public:
+  ~RestoreCurrentDirectory()
+  {
+    EXPECT_TRUE(usvfs::hook_SetCurrentDirectoryW(original.c_str()));
+  }
+
+private:
+  const std::wstring original = winapi::wide::getCurrentDirectory();
+};
+
+TEST(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
+{
+  usvfsInitLogging();
+  auto params = defaultUsvfsParams("usvfs_cwd_test");
+  std::unique_ptr<usvfs::HookContext> context(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_NE(nullptr, context);
+
+  RestoreCurrentDirectory restore;
+  constexpr auto first  = LR"(X:\usvfs_first)";
+  constexpr auto second = LR"(Y:\usvfs_second)";
+  const usvfs::RedirectionDataLocal target(ush::string_cast<std::string>(
+      test::path_of_test_bin().wstring(), ush::CodePage::UTF8));
+  for (const auto directory : {first, second}) {
+    ASSERT_NE(nullptr, context->redirectionTable().addDirectory(directory, target));
+    ASSERT_TRUE(usvfs::hook_SetCurrentDirectoryW(directory));
+  }
+
+  constexpr int rounds = 128;
+  std::barrier phase(2);
+  bool writesSucceeded = true;
+  std::jthread writer([&] {
+    for (int round = 0; round < rounds; ++round) {
+      phase.arrive_and_wait();
+      if (!usvfs::hook_SetCurrentDirectoryW(round % 2 == 0 ? first : second)) {
+        writesSucceeded = false;
+      }
+      phase.arrive_and_wait();
+    }
+  });
+
+  for (int round = 0; round < rounds; ++round) {
+    phase.arrive_and_wait();
+    wchar_t buffer[MAX_PATH + 1]{};
+    const DWORD length = usvfs::hook_GetCurrentDirectoryW(MAX_PATH, buffer);
+    const std::wstring_view directory(buffer);
+    EXPECT_EQ(directory.size(), length);
+    EXPECT_TRUE(directory == first || directory == second) << buffer;
+
+    const DWORD resolved =
+        usvfs::hook_GetFullPathNameW(L"file.txt", MAX_PATH, buffer, nullptr);
+    const std::wstring_view path(buffer);
+    EXPECT_EQ(path.size(), resolved);
+    EXPECT_TRUE(path == LR"(X:\usvfs_first\file.txt)" ||
+                path == LR"(Y:\usvfs_second\file.txt)")
+        << buffer;
+
+    EXPECT_NE(0UL,
+              usvfs::hook_GetFullPathNameW(L"X:file.txt", MAX_PATH, buffer, nullptr));
+    EXPECT_STREQ(LR"(X:\usvfs_first\file.txt)", buffer);
+
+    phase.arrive_and_wait();
+    EXPECT_NE(0UL, usvfs::hook_GetCurrentDirectoryW(MAX_PATH, buffer));
+    EXPECT_STREQ(round % 2 == 0 ? first : second, buffer);
+  }
+  writer.join();
+  EXPECT_TRUE(writesSucceeded);
 }
 
 TEST_F(USVFSTest, GetCurrentDirectoryAHookReportsRequiredSize)

@@ -30,24 +30,25 @@ public:
 
   bool get(wstring& currentDir, const wchar_t* forRelativePath = nullptr)
   {
-    int index = m_currentDrive;
-    if (forRelativePath && *forRelativePath && forRelativePath[1] == ':')
-      if (!getDriveIndex(forRelativePath, index))
-        spdlog::get("usvfs")->warn(
-            "CurrentDirectoryTracker::get() invalid drive letter: {}, will use current "
-            "drive {}",
-            string_cast<std::string>(forRelativePath),
-            static_cast<char>('A' + index));  // prints '@' for m_currentDrive == -1
-    if (index < 0)
-      return false;
-
     std::shared_lock<std::shared_mutex> lock(m_mutex);
-    if (m_perDrive[index].empty())
-      return false;
-    else {
+    int index                  = m_currentDrive;
+    const bool hasInvalidDrive = forRelativePath && *forRelativePath &&
+                                 forRelativePath[1] == ':' &&
+                                 !getDriveIndex(forRelativePath, index);
+    const bool hasDirectory    = index >= 0 && !m_perDrive[index].empty();
+    if (hasDirectory) {
       currentDir = m_perDrive[index];
-      return true;
     }
+    lock.unlock();
+
+    if (hasInvalidDrive) {
+      spdlog::get("usvfs")->warn(
+          "CurrentDirectoryTracker::get() invalid drive letter: {}, will use current "
+          "drive {}",
+          string_cast<std::string>(forRelativePath),
+          static_cast<char>('A' + index));  // prints '@' for m_currentDrive == -1
+    }
+    return hasDirectory;
   }
 
   bool set(const wstring& currentDir)
