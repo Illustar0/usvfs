@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <latch>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -1250,26 +1253,47 @@ QueryOutcome replay(const ListedQuery& native, bool isFirstCall, NTSTATUS fillSt
 // at once, which only an asynchronous handle shows.
 bool isFirstQueryPended(const std::filesystem::path& path, std::wstring_view pattern)
 {
-  const HANDLE directory = ::CreateFileW(
+  const HANDLE rawDirectory = ::CreateFileW(
       path.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-  EXPECT_NE(INVALID_HANDLE_VALUE, directory);
-  const HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (rawDirectory == INVALID_HANDLE_VALUE) {
+    const DWORD error = ::GetLastError();
+    ADD_FAILURE() << "CreateFileW failed: " << error;
+    return false;
+  }
+  using ScopedHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+  const ScopedHandle directory(rawDirectory, ::CloseHandle);
+  const ScopedHandle event(::CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                           ::CloseHandle);
+  if (!event) {
+    const DWORD error = ::GetLastError();
+    ADD_FAILURE() << "CreateEventW failed: " << error;
+    return false;
+  }
   usvfs::UnicodeString fileName(pattern.data(), pattern.size());
 
   IO_STATUS_BLOCK statusBlock;
   alignas(8) std::array<std::byte, 0x800> buffer;
   const NTSTATUS status = nativeQueryDirectoryFile()(
-      directory, event, nullptr, nullptr, &statusBlock, buffer.data(),
+      directory.get(), event.get(), nullptr, nullptr, &statusBlock, buffer.data(),
       static_cast<ULONG>(buffer.size()), FileDirectoryInformation, FALSE,
       static_cast<PUNICODE_STRING>(fileName), FALSE);
-  if (status == STATUS_PENDING) {
-    // the query writes the buffer and status block until it completes
-    ::WaitForSingleObject(event, INFINITE);
+  if (status != STATUS_PENDING) {
+    return false;
   }
-  ::CloseHandle(event);
-  ::CloseHandle(directory);
-  return status == STATUS_PENDING;
+
+  const DWORD waitResult = ::WaitForSingleObject(event.get(), COMPLETION_TIMEOUT);
+  if (waitResult != WAIT_OBJECT_0) {
+    ::CancelIoEx(directory.get(), nullptr);
+    // the query writes the buffer and status block until it completes
+    if (::WaitForSingleObject(event.get(), COMPLETION_TIMEOUT) != WAIT_OBJECT_0) {
+      std::fputs("NtQueryDirectoryFile completion unconfirmed after cancellation\n",
+                 stderr);
+      std::abort();
+    }
+    EXPECT_EQ(WAIT_OBJECT_0, waitResult);
+  }
+  return true;
 }
 
 }  // namespace
