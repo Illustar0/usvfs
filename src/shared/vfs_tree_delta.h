@@ -66,6 +66,7 @@ public:
   // the effective mapping at that position in the log.
   bool append(DeltaOp op, std::wstring_view path = {}, std::wstring_view target = {},
               VfsNodeFlags flags = 0, bool overwrite = true);
+  uint32_t appendTombstone(std::wstring_view path, std::wstring_view target);
   uint64_t committedSeq() const noexcept;
 
 private:
@@ -83,6 +84,12 @@ struct DecodedChildEntry
   std::wstring name;
   std::wstring target;
   VfsNodeFlags flags;
+};
+
+struct Tombstone
+{
+  std::wstring target;
+  uint32_t deletionSequence = 0;
 };
 
 // One cursor per materialization. Supply the same immutable base generation to
@@ -106,7 +113,7 @@ public:
   std::optional<std::vector<DecodedChildEntry>>
   listDirectoryChildren(std::wstring_view dirPath,
                         const BaseSnapshotView* base = nullptr) const;
-  std::optional<std::wstring> findTombstone(std::wstring_view virtualPath) const;
+  std::optional<Tombstone> findTombstone(std::wstring_view virtualPath) const;
   std::optional<std::wstring> findInverse(std::wstring_view physicalSource,
                                           const BaseSnapshotView* base = nullptr) const;
 

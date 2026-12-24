@@ -273,6 +273,28 @@ TEST_F(VfsNamespaceTest, OnlyTheDeletingHostRecreatesAtTheOriginalTarget)
   EXPECT_EQ(L"D:\\Output\\new", reader.resolveCreateTarget(L"C:/temp/new"));
 }
 
+TEST_F(VfsNamespaceTest, OnlyTheLatestDeleterCanRecreateAtTheSameTarget)
+{
+  constexpr auto path   = L"Data/plugin.ini";
+  constexpr auto target = LR"(D:\Mod\plugin.ini)";
+  ASSERT_TRUE(host.addDirectory(L"Data", LR"(D:\Output)", VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(host.addFile(path, target));
+  ASSERT_TRUE(host.removeMapping(path, target));
+  ASSERT_TRUE(host.addTombstone(path, target));
+  auto other = attach();
+  ASSERT_EQ(target, host.findRecreateTarget(path));
+  EXPECT_FALSE(other.findRecreateTarget(path));
+
+  ASSERT_TRUE(other.addFile(path, target));
+  ASSERT_TRUE(other.removeMapping(path, target));
+  ASSERT_TRUE(other.addTombstone(path, target));
+
+  EXPECT_EQ(target, host.findTombstone(path));
+  EXPECT_FALSE(host.findRecreateTarget(path));
+  EXPECT_EQ(LR"(D:\Output\plugin.ini)", host.resolveCreateTarget(path));
+  EXPECT_EQ(target, other.findRecreateTarget(path));
+}
+
 TEST_F(VfsNamespaceTest, ReaderSeesTombstonesAddedAfterPublication)
 {
   auto reader = attach();

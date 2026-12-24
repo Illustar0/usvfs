@@ -94,7 +94,7 @@ private:
   bool m_frozen;
   VfsPublication m_publication;
   StagingTree m_staging;
-  std::unordered_map<std::wstring, std::wstring, NtCiHash, NtCiEqual> m_tombstones;
+  std::unordered_map<std::wstring, Tombstone, NtCiHash, NtCiEqual> m_tombstones;
   std::shared_ptr<BaseSnapshot> m_base;
   std::optional<DeltaShm> m_delta;
   std::unique_ptr<MaterializedDelta> m_materialized;

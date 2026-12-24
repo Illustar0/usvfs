@@ -92,8 +92,9 @@ VfsPublication VfsNamespace::ensurePublished()
   if (!delta) {
     throw std::runtime_error("cannot create VFS delta " + publication.deltaShmPrefix);
   }
-  for (const auto& [path, target] : m_tombstones) {
-    if (!delta->append(DeltaOp::DeleteTombstone, path, target)) {
+  for (auto& [path, tombstone] : m_tombstones) {
+    tombstone.deletionSequence = delta->appendTombstone(path, tombstone.target);
+    if (!tombstone.deletionSequence) {
       throw std::runtime_error("cannot publish VFS tombstone");
     }
   }
@@ -184,7 +185,10 @@ std::optional<std::wstring> VfsNamespace::localTombstone(std::wstring_view path)
     return std::nullopt;
   }
   const auto found = m_tombstones.find(normalizeVfsPathKey(path));
-  return found == m_tombstones.end() ? std::nullopt : std::optional(found->second);
+  if (found == m_tombstones.end()) {
+    return std::nullopt;
+  }
+  return found->second.target;
 }
 
 std::optional<std::wstring> VfsNamespace::findTombstone(std::wstring_view path) const
@@ -193,8 +197,12 @@ std::optional<std::wstring> VfsNamespace::findTombstone(std::wstring_view path) 
   if (!m_frozen) {
     return localTombstone(path);
   }
-  const auto* delta = overlay();
-  return delta ? delta->findTombstone(path) : std::nullopt;
+  if (const auto* delta = overlay()) {
+    if (auto deleted = delta->findTombstone(path)) {
+      return std::move(deleted->target);
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<std::wstring>
@@ -209,13 +217,18 @@ VfsNamespace::findRecreateTarget(std::wstring_view path) const
     return std::nullopt;
   }
   auto deleted = delta->findTombstone(path);
+  if (!deleted) {
+    return std::nullopt;
+  }
   // Only the deleting process may rewrite the original mod in place. Other
   // processes use the normal create-target path, including parent creation.
-  if (deleted && localTombstone(path) != deleted &&
+  const auto local = m_tombstones.find(normalizeVfsPathKey(path));
+  if ((local == m_tombstones.end() ||
+       local->second.deletionSequence != deleted->deletionSequence) &&
       delta->resolveCreateTarget(path, base())) {
     return std::nullopt;
   }
-  return deleted;
+  return std::move(deleted->target);
 }
 
 std::optional<std::wstring>
@@ -419,15 +432,16 @@ bool VfsNamespace::addTombstone(std::wstring_view path,
                                 std::wstring_view recreateTarget)
 {
   std::unique_lock lock(m_mutex);
+  Tombstone tombstone{std::wstring(recreateTarget)};
   if (m_frozen) {
-    if (!m_delta->append(DeltaOp::DeleteTombstone, path, recreateTarget)) {
+    tombstone.deletionSequence = m_delta->appendTombstone(path, recreateTarget);
+    if (!tombstone.deletionSequence) {
       return false;
     }
   } else {
     m_staging.removeNode(path);
   }
-  m_tombstones.insert_or_assign(normalizeVfsPathKey(path),
-                                std::wstring(recreateTarget));
+  m_tombstones.insert_or_assign(normalizeVfsPathKey(path), std::move(tombstone));
   return true;
 }
 

@@ -397,9 +397,13 @@ TEST_F(MaterializedDeltaTest, TombstonesAreSharedAndClearedByFileAndDirectoryUps
   ASSERT_TRUE(reader);
   MaterializedDelta consumer(*reader);
   constexpr auto path = L"C:/Data/SKSE/Old.ini";
-  ASSERT_TRUE(writer->append(DeltaOp::DeleteTombstone, path, L"recreate"));
+  const auto sequence = writer->appendTombstone(path, L"recreate");
+  ASSERT_NE(0u, sequence);
   ASSERT_TRUE(consumer.replay(base));
-  EXPECT_EQ(L"recreate", consumer.findTombstone(LR"(c:\DATA\skse\OLD.ini)"));
+  const auto deleted = consumer.findTombstone(LR"(c:\DATA\skse\OLD.ini)");
+  ASSERT_TRUE(deleted);
+  EXPECT_EQ(L"recreate", deleted->target);
+  EXPECT_EQ(sequence, deleted->deletionSequence);
   EXPECT_FALSE(consumer.findNode(path, base));
   ASSERT_TRUE(writer->append(DeltaOp::UpsertFile, L"c:/data/SKSE/old.ini", L"new"));
   ASSERT_TRUE(consumer.replay(base));

@@ -169,8 +169,8 @@ struct DeltaShm::State
   uint32_t generation = 0;
   uint32_t capacity   = 0;
 
-  bool append(DeltaOp op, std::wstring_view path, std::wstring_view target,
-              VfsNodeFlags flags, bool overwrite, auto canCommit);
+  uint32_t append(DeltaOp op, std::wstring_view path, std::wstring_view target,
+                  VfsNodeFlags flags, bool overwrite, auto canCommit);
 
   ~State()
   {
@@ -322,17 +322,25 @@ uint64_t DeltaShm::committedSeq() const noexcept
 bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view target,
                       VfsNodeFlags flags, bool overwrite)
 {
-  return m_state->append(op, path, target, flags, overwrite, [] {
+  const auto sequence = m_state->append(op, path, target, flags, overwrite, [] {
+    return true;
+  });
+  return sequence != 0;
+}
+
+uint32_t DeltaShm::appendTombstone(std::wstring_view path, std::wstring_view target)
+{
+  return m_state->append(DeltaOp::DeleteTombstone, path, target, 0, true, [] {
     return true;
   });
 }
 
-bool DeltaShm::State::append(DeltaOp op, std::wstring_view path,
-                             std::wstring_view target, VfsNodeFlags flags,
-                             bool overwrite, auto canCommit)
+uint32_t DeltaShm::State::append(DeltaOp op, std::wstring_view path,
+                                 std::wstring_view target, VfsNodeFlags flags,
+                                 bool overwrite, auto canCommit)
 {
   if (!mutex || path.size() > UINT16_MAX || target.size() > UINT16_MAX) {
-    return false;
+    return 0;
   }
   const DeltaRecordHeader header{op,
                                  flags,
@@ -341,32 +349,32 @@ bool DeltaShm::State::append(DeltaOp op, std::wstring_view path,
                                  static_cast<uint16_t>(path.size()),
                                  static_cast<uint16_t>(target.size())};
   if (!validRecord({header, path, target})) {
-    return false;
+    return 0;
   }
   const WriterLock lock(mutex);
   if (!lock.acquired() || !canCommit())
-    return false;
+    return 0;
 
   auto& published = this->header().committedState;
   auto position   = Position::unpack(published.load(std::memory_order_acquire));
   if (!position.valid(capacity))
-    return false;
+    return 0;
   const auto size      = static_cast<uint32_t>(recordSize(header));
   const auto remaining = windowBytes - position.end % windowBytes;
   const auto skip      = size > remaining ? remaining : 0;
   if (skip + size > capacity - position.end)
-    return false;
+    return 0;
   if (skip >= sizeof(Padding)) {
     auto* padding = at(writer, position.end, true);
     if (!padding)
-      return false;
+      return 0;
     const Padding marker{Padding::tag, skip};
     std::memcpy(padding, &marker, sizeof(marker));
   }
   position.end += skip;
   auto* output = at(writer, position.end, true);
   if (!output)
-    return false;
+    return 0;
   std::memcpy(output, &header, sizeof(header));
   size_t used = sizeof(header);
   for (const auto text : {path, target}) {
@@ -379,9 +387,9 @@ bool DeltaShm::State::append(DeltaOp op, std::wstring_view path,
   std::memset(output + used, 0, size - used);
   // Even after WAIT_ABANDONED only this prefix is visible. A successor can
   // overwrite any unfinished padding or record without scanning the log.
-  published.store(Position{position.end + size, position.sequence + 1}.packed(),
-                  std::memory_order_release);
-  return true;
+  const Position committed{position.end + size, position.sequence + 1};
+  published.store(committed.packed(), std::memory_order_release);
+  return committed.sequence;
 }
 
 namespace
@@ -712,7 +720,7 @@ bool MaterializedDelta::appendIfApplicable(const BaseSnapshotView* base, DeltaOp
                                            std::wstring_view target, VfsNodeFlags flags,
                                            bool overwrite)
 {
-  return m_state->log->append(op, path, target, flags, overwrite, [&] {
+  const auto canCommit = [&] {
     if (!replay(base)) {
       return false;
     }
@@ -730,7 +738,8 @@ bool MaterializedDelta::appendIfApplicable(const BaseSnapshotView* base, DeltaOp
     default:
       return false;
     }
-  });
+  };
+  return m_state->log->append(op, path, target, flags, overwrite, canCommit) != 0;
 }
 
 bool MaterializedDelta::canUpsert(std::wstring_view path, bool directory,
@@ -832,8 +841,7 @@ MaterializedDelta::listDirectoryChildren(std::wstring_view path,
   return entries;
 }
 
-std::optional<std::wstring>
-MaterializedDelta::findTombstone(std::wstring_view path) const
+std::optional<Tombstone> MaterializedDelta::findTombstone(std::wstring_view path) const
 {
   std::shared_lock lock(m_state->mutex);
   const auto* node = &m_state->root;
@@ -850,7 +858,7 @@ MaterializedDelta::findTombstone(std::wstring_view path) const
   if (!node->deletionSequence) {
     return std::nullopt;
   }
-  return node->tombstoneTarget;
+  return Tombstone{node->tombstoneTarget, node->deletionSequence};
 }
 
 std::optional<std::wstring>
