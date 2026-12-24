@@ -23,6 +23,9 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "stringcast.h"
 #include "stringutils.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace usvfs
 {
 
@@ -69,8 +72,19 @@ UnicodeString& UnicodeString::appendPath(PUNICODE_STRING path)
 
 void UnicodeString::update()
 {
-  m_Data.Length        = static_cast<USHORT>(size() * sizeof(WCHAR));
-  m_Data.MaximumLength = static_cast<USHORT>((m_Buffer.capacity() - 1) * sizeof(WCHAR));
+  if (m_Buffer.empty()) {
+    m_Buffer.push_back(L'\0');
+  }
+
+  // Geometric growth can push vector capacity past the largest even USHORT byte
+  // count (0xFFFE) even when the path itself fits in a UNICODE_STRING.
+  constexpr size_t kMaxUnicodeChars =
+      std::numeric_limits<USHORT>::max() / sizeof(WCHAR);
+  const size_t length   = std::min(size(), kMaxUnicodeChars);
+  const size_t capacity = std::min(m_Buffer.capacity() - 1, kMaxUnicodeChars);
+
+  m_Data.Length        = static_cast<USHORT>(length * sizeof(WCHAR));
+  m_Data.MaximumLength = static_cast<USHORT>(capacity * sizeof(WCHAR));
   m_Data.Buffer        = m_Buffer.data();
 }
 
