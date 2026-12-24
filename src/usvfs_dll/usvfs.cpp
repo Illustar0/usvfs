@@ -27,6 +27,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "usvfsparametersprivate.h"
 #include <dos_path.h>
 #include <inject.h>
+#include <ntdll_declarations.h>
 #include <shmlogger.h>
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
@@ -36,6 +37,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 // note that there's a mix of boost and std filesystem stuff in this file and
 // that they're not completely compatible
+#include <array>
 #include <filesystem>
 #include <mutex>
 
@@ -654,76 +656,129 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
   }
 }
 
+namespace
+{
+struct DirectoryScanner
+{
+  const std::vector<std::wstring> skipDirectories;
+  const std::vector<std::wstring> skipFileSuffixes;
+  const unsigned int flags;
+  winapi::ex::wide::ReparseCycleGuard ancestors;
+  alignas(FILE_FULL_DIR_INFORMATION)
+      std::array<std::byte, winapi::ex::wide::kDirectoryScanBufferSize> buffer;
+
+  DirectoryScanner(const usvfs::HookContext& hooks, unsigned int linkFlags)
+      : skipDirectories(wideSkipList(hooks.skipDirectories())),
+        skipFileSuffixes(wideSkipList(hooks.skipFileSuffixes())), flags(linkFlags)
+  {}
+
+  DWORD scan(ush::ScannedDirectory& root)
+  {
+    // Descendants may cross MAX_PATH even when the mount root is short.
+    const auto dosPath = ush::DosPath::fromFullPath(root.source);
+    const auto path    = dosPath ? dosPath->verbatimWin32Path() : root.source;
+    if (!ancestors.enterRoot(path.c_str())) {
+      return ERROR_PATH_NOT_FOUND;
+    }
+    return scanChildren(root, path);
+  }
+
+private:
+  static std::wstring below(const std::wstring& parent, std::wstring_view name)
+  {
+    std::wstring result(parent);
+    if (!result.empty() && result.back() != L'\\' && result.back() != L'/') {
+      result.push_back(L'\\');
+    }
+    result.append(name);
+    return result;
+  }
+
+  DWORD scanChildren(ush::ScannedDirectory& parent, const std::wstring& path)
+  {
+    // quickFindFiles owns the returned names, so descent can reuse the same buffer.
+    auto entries = winapi::ex::wide::quickFindFiles(path.c_str(), L"*", buffer);
+    for (auto& entry : entries) {
+      auto& name = entry.fileName;
+      if (name == L"." || name == L"..") {
+        continue;
+      }
+      const bool directory = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      const bool skipped =
+          directory ? std::ranges::any_of(skipDirectories,
+                                          [&](const auto& skip) {
+                                            return ush::ntCiEquals(name, skip);
+                                          })
+                    : fileNameInSkipSuffixes(name, skipFileSuffixes);
+      if (skipped) {
+        if (flags & LINKFLAG_FAILIFSKIPPED) {
+          return ERROR_INVALID_DATA;
+        }
+        continue;
+      }
+      if (!directory) {
+        const bool inverse = shouldAddToInverseTree(name);
+        parent.files.push_back({std::move(name), inverse});
+        continue;
+      }
+
+      // Directory enumeration supplies long names, including below an aliased root.
+      auto destination = below(parent.destinationKey, name);
+      if ((flags & LINKFLAG_FAILIFEXISTS) &&
+          winapi::ex::wide::fileExists(destination.c_str())) {
+        return ERROR_FILE_EXISTS;
+      }
+      const auto childPath = below(path, name);
+      if (!ancestors.tryEnterChild(childPath.c_str(), entry.attributes)) {
+        continue;
+      }
+      auto& child          = parent.directories.emplace_back();
+      child.source         = below(parent.source, name);
+      child.sourceKey      = below(parent.sourceKey, name);
+      child.destinationKey = std::move(destination);
+      const DWORD error    = scanChildren(child, childPath);
+      ancestors.leave();
+      if (error != ERROR_SUCCESS) {
+        return error;
+      }
+    }
+    return ERROR_SUCCESS;
+  }
+};
+}  // namespace
+
 BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
                                             unsigned int flags)
 {
-  // TODO change notification not yet implemented
   try {
     if ((flags & LINKFLAG_FAILIFEXISTS) && winapi::ex::wide::fileExists(destination)) {
       SetLastError(ERROR_FILE_EXISTS);
       return FALSE;
     }
 
-    auto& vfs                 = context->vfs();
-    const auto destinationKey = treeKeyOfLinkPath(destination);
-    if (!assertPathExists(vfs, destinationKey)) {
+    auto& vfs = context->vfs();
+    ush::ScannedDirectory root;
+    root.destinationKey = treeKeyOfLinkPath(destination);
+    if (!assertPathExists(vfs, root.destinationKey)) {
       SetLastError(ERROR_PATH_NOT_FOUND);
       return FALSE;
     }
-    const bool createTarget    = (flags & LINKFLAG_CREATETARGET) != 0;
-    const std::wstring sourceW = std::wstring(source) + L"\\";
-    if (!vfs.addDirectory(destinationKey, sourceW,
-                          createTarget ? ush::VFS_FLAG_CREATETARGET : 0,
-                          createTarget)) {
-      const auto existing = vfs.findNode(destinationKey);
-      if (createTarget || !existing || !(existing->flags & ush::VFS_FLAG_DIRECTORY)) {
-        SetLastError(ERROR_INVALID_DATA);
+    root.source = source;
+    if (flags & LINKFLAG_RECURSIVE) {
+      root.sourceKey    = treeKeyOfLinkPath(source);
+      const DWORD error = DirectoryScanner(*context, flags).scan(root);
+      if (error != ERROR_SUCCESS) {
+        SetLastError(error);
         return FALSE;
       }
     }
-
-    if (flags & LINKFLAG_RECURSIVE) {
-      const auto skipDirectories  = wideSkipList(context->skipDirectories());
-      const auto skipFileSuffixes = wideSkipList(context->skipFileSuffixes());
-      const auto sourceP          = ush::toWin32Path(source);
-      const auto sourceKey        = treeKeyOfLinkPath(source) + L"\\";
-      const auto destinationW     = destinationKey + L"\\";
-      for (const auto& file : winapi::ex::wide::quickFindFiles(sourceP.c_str(), L"*")) {
-        const auto& name = file.fileName;
-        if (name == L"." || name == L"..") {
-          continue;
-        }
-        const bool directory = (file.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        const bool skipped =
-            directory ? std::ranges::any_of(skipDirectories,
-                                            [&](const auto& entry) {
-                                              return ush::ntCiEquals(name, entry);
-                                            })
-                      : fileNameInSkipSuffixes(name, skipFileSuffixes);
-        if (skipped) {
-          if (flags & LINKFLAG_FAILIFSKIPPED) {
-            return FALSE;
-          }
-          continue;
-        }
-        const auto child = destinationW + name;
-        if (directory) {
-          if (!usvfsVirtualLinkDirectoryStatic((sourceW + name).c_str(), child.c_str(),
-                                               flags)) {
-            return FALSE;
-          }
-        } else if (!vfs.addFile(child, sourceW + name) ||
-                   (shouldAddToInverseTree(name) &&
-                    !vfs.setInverse(sourceKey + name, child))) {
-          SetLastError(ERROR_INVALID_DATA);
-          return FALSE;
-        }
-      }
+    if (!vfs.mergeDirectory(root, (flags & LINKFLAG_CREATETARGET) != 0)) {
+      SetLastError(ERROR_INVALID_DATA);
+      return FALSE;
     }
     return TRUE;
   } catch (const std::exception& e) {
-    spdlog::get("usvfs")->error("failed to copy file {}", e.what());
-    // TODO: no clue what's wrong
+    spdlog::get("usvfs")->error("failed to link directory {}", e.what());
     SetLastError(ERROR_INVALID_DATA);
     return FALSE;
   }

@@ -1,0 +1,272 @@
+// Userspace Virtual Filesystem
+//
+// Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+//
+// This file is part of usvfs.
+//
+// usvfs is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// usvfs is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with usvfs. If not, see <http://www.gnu.org/licenses/>.
+
+#include "tvfs_test.h"
+#include <exceptionex.h>
+#include <fstream>
+#include <test_helpers.h>
+#include <usvfsparametersprivate.h>
+#include <vfs_namespace.h>
+
+namespace
+{
+namespace ush    = usvfs::shared;
+namespace scanfs = std::filesystem;
+
+ush::VfsNamespace publish()
+{
+  char name[128]{};
+  usvfsGetCurrentVFSName(name, sizeof(name));
+  EXPECT_NE('\0', name[0]);
+  return ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
+}
+
+TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)
+{
+  constexpr auto destination = LR"(C:\usvfs_link.exe)";
+  constexpr auto otherSource = LR"(C:\Windows\System32\kernel32.dll)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(REAL_FILEW, destination, 0));
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL linked =
+      usvfsVirtualLinkFile(otherSource, destination, LINKFLAG_FAILIFEXISTS);
+  const DWORD error = ::GetLastError();
+  EXPECT_FALSE(linked);
+  EXPECT_EQ(ERROR_FILE_EXISTS, error);
+  auto reader     = publish();
+  const auto file = reader.findNode(destination);
+  ASSERT_TRUE(file);
+  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(REAL_FILEW, file->target);
+  EXPECT_EQ(destination, reader.findInverse(REAL_FILEW));
+  EXPECT_FALSE(reader.findInverse(otherSource));
+  ASSERT_TRUE(usvfsVirtualLinkFile(otherSource, destination, 0));
+  const auto replacement = reader.findNode(destination);
+  ASSERT_TRUE(replacement);
+  EXPECT_FALSE(replacement->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(otherSource, replacement->target);
+  EXPECT_EQ(destination, reader.findInverse(otherSource));
+}
+
+TEST_F(USVFSTestAuto, VirtualLinkFileExcludesTrailingDotsFromInverseTree)
+{
+  constexpr auto source      = LR"(\\?\C:\test.)";
+  constexpr auto destination = LR"(C:\usvfs_link.txt)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(source, destination, 0));
+  auto reader     = publish();
+  const auto file = reader.findNode(destination);
+  ASSERT_TRUE(file);
+  EXPECT_EQ(source, file->target);
+  EXPECT_FALSE(reader.findInverse(LR"(C:\test.)"));
+  EXPECT_FALSE(reader.findInverse(LR"(C:\test)"));
+}
+
+TEST_F(USVFSTestAuto, MixedCaseModuleExtensionsHaveInverseMappings)
+{
+  constexpr auto executable = LR"(C:\app.ExE)";
+  constexpr auto library    = LR"(C:\plugin.DlL)";
+  ASSERT_TRUE(usvfsVirtualLinkFile(executable, LR"(C:\linked.exe)", 0));
+  auto reader = publish();
+  ASSERT_TRUE(usvfsVirtualLinkFile(library, LR"(C:\linked.dll)", 0));
+  EXPECT_EQ(LR"(C:\linked.exe)", reader.findInverse(executable));
+  EXPECT_EQ(LR"(C:\linked.dll)", reader.findInverse(library));
+}
+
+TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
+{
+  const auto library =
+      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"));
+  const scanfs::path destination = LR"(C:\usvfs_modules)";
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(library.parent_path().c_str(),
+                                              destination.c_str(), LINKFLAG_RECURSIVE));
+  auto reader            = publish();
+  const auto virtualFile = destination / library.filename();
+  const auto file        = reader.findNode(virtualFile.native());
+  ASSERT_TRUE(file);
+  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
+  EXPECT_EQ(library.native(), file->target);
+  EXPECT_EQ(virtualFile.native(), reader.findInverse(library.native()));
+}
+
+TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedFile)
+{
+  const auto source =
+      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\data)");
+  ASSERT_TRUE(scanfs::is_regular_file(source / L"docs" / L"doc.skip"));
+  usvfsAddSkipFileSuffix(L".skip");
+  ON_BLOCK_EXIT([] {
+    usvfsClearSkipFileSuffixes();
+  });
+  EXPECT_FALSE(
+      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_data)",
+                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
+}
+
+TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedDirectory)
+{
+  const auto source =
+      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\mods)");
+  ASSERT_TRUE(scanfs::is_directory(source / L"mod1" / L"docs"));
+  usvfsAddSkipDirectory(L"docs");
+  ON_BLOCK_EXIT([] {
+    usvfsClearSkipDirectories();
+  });
+  EXPECT_FALSE(
+      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_mods)",
+                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
+}
+
+TEST_F(USVFSTestAuto, RecursiveLinkPreservesNestedDirectoryConflict)
+{
+  const auto root = test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest)");
+  const auto source      = root / L"source" / L"data";
+  const auto destination = root / L"expected" / L"data";
+  ASSERT_TRUE(scanfs::is_directory(source / L"docs"));
+  ASSERT_TRUE(scanfs::is_directory(destination / L"docs"));
+  // Keep the final dot for the root check so the conflict occurs in docs.
+  const auto verbatim = LR"(\\?\)" + (destination / L".").wstring();
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(verbatim.c_str()));
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL linked = usvfsVirtualLinkDirectoryStatic(
+      source.c_str(), verbatim.c_str(), LINKFLAG_RECURSIVE | LINKFLAG_FAILIFEXISTS);
+  const DWORD error = ::GetLastError();
+  EXPECT_FALSE(linked);
+  EXPECT_EQ(ERROR_FILE_EXISTS, error);
+}
+
+class StaticDirectoryLinkTest : public USVFSTestAuto
+{
+protected:
+  test::TemporaryDirectory directory{L"usvfs_mount_"};
+  const scanfs::path destination = directory.root / L"Data";
+  const scanfs::path first       = directory.root / L"mod1";
+  const scanfs::path second      = directory.root / L"mod2";
+  const scanfs::path overwrite   = directory.root / L"Overwrite";
+
+  void SetUp() override
+  {
+    USVFSTestAuto::SetUp();
+    ASSERT_TRUE(scanfs::create_directories(first / L"sub"));
+  }
+
+  void TearDown() override
+  {
+    USVFSTestAuto::TearDown();
+    directory.clear();
+  }
+};
+
+TEST_F(StaticDirectoryLinkTest, SkipsJunctionBackToModRootButKeepsRealDescendants)
+{
+  ASSERT_TRUE(scanfs::create_directory(first / L"sub" / L"real"));
+  ASSERT_TRUE(std::ofstream(first / L"root.txt").good());
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"real" / L"leaf.txt").good());
+  directory.createJunction(first / L"sub" / L"loop", first);
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(
+      first.c_str(), destination.c_str(), LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
+  auto reader = publish();
+  EXPECT_FALSE(reader.findNode((destination / L"sub" / L"loop").native()));
+  EXPECT_TRUE(reader.findNode((destination / L"root.txt").native()));
+  const auto leaf =
+      reader.findNode((destination / L"sub" / L"real" / L"leaf.txt").native());
+  ASSERT_TRUE(leaf);
+  EXPECT_EQ((first / L"sub" / L"real" / L"leaf.txt").native(), leaf->target);
+}
+
+TEST_F(StaticDirectoryLinkTest, MergesModsUnderTheFirstDirectoryAndPublishesModuleKeys)
+{
+  const auto sub = destination / L"sub";
+  ASSERT_TRUE(scanfs::create_directories(second / L"SUB" / L"new"));
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"first.txt").good());
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"plugin.dll").good());
+  ASSERT_TRUE(std::ofstream(second / L"SUB" / L"Plugin.DLL").good());
+  ASSERT_TRUE(std::ofstream(second / L"SUB" / L"new" / L"tool.Exe").good());
+  for (const auto& mod : {first, second}) {
+    ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(mod.c_str(), destination.c_str(),
+                                                LINKFLAG_RECURSIVE));
+  }
+  auto reader       = publish();
+  const auto parent = reader.findNode(sub.native());
+  ASSERT_TRUE(parent);
+  EXPECT_EQ(L"sub", parent->name);
+  EXPECT_EQ((first / L"sub").wstring() + L"\\", parent->target);
+  EXPECT_TRUE(reader.findNode((sub / L"first.txt").native()));
+  const auto plugin = reader.findNode((sub / L"plugin.dll").native());
+  ASSERT_TRUE(plugin);
+  EXPECT_EQ(L"Plugin.DLL", plugin->name);
+  EXPECT_EQ((second / L"SUB" / L"Plugin.DLL").native(), plugin->target);
+  EXPECT_EQ((destination / L"SUB" / L"Plugin.DLL").native(),
+            reader.findInverse(plugin->target));
+  const auto tool = reader.findNode((sub / L"new" / L"tool.exe").native());
+  ASSERT_TRUE(tool);
+  EXPECT_EQ((destination / L"SUB" / L"new" / L"tool.Exe").native(),
+            reader.findInverse(tool->target));
+}
+
+TEST_F(StaticDirectoryLinkTest, PublishedCreateTargetMergesNewModulesWithoutLosingFiles)
+{
+  const auto sub = destination / L"sub";
+  ASSERT_TRUE(scanfs::create_directory(overwrite));
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"first.txt").good());
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(first.c_str(), destination.c_str(),
+                                              LINKFLAG_RECURSIVE));
+  constexpr auto flags = LINKFLAG_RECURSIVE | LINKFLAG_CREATETARGET;
+  ASSERT_TRUE(
+      usvfsVirtualLinkDirectoryStatic(overwrite.c_str(), destination.c_str(), flags));
+  auto reader = publish();
+  EXPECT_EQ((overwrite / L"sub" / L"generated.ini").native(),
+            reader.resolveCreateTarget((sub / L"generated.ini").native()));
+  ASSERT_TRUE(scanfs::create_directory(overwrite / L"sub"));
+  ASSERT_TRUE(std::ofstream(overwrite / L"sub" / L"runtime.dll").good());
+  ASSERT_TRUE(
+      usvfsVirtualLinkDirectoryStatic(overwrite.c_str(), destination.c_str(), flags));
+  const auto updated = reader.findNode(sub.native());
+  ASSERT_TRUE(updated);
+  EXPECT_NE(0, updated->flags & ush::VFS_FLAG_CREATETARGET);
+  EXPECT_EQ((overwrite / L"sub").wstring() + L"\\", updated->target);
+  EXPECT_TRUE(reader.findNode((sub / L"first.txt").native()));
+  EXPECT_TRUE(reader.findNode((sub / L"runtime.dll").native()));
+  EXPECT_EQ((sub / L"runtime.dll").native(),
+            reader.findInverse((overwrite / L"sub" / L"runtime.dll").native()));
+}
+
+TEST_F(StaticDirectoryLinkTest, NonRecursiveLinkOnlyMapsRootAndLaterScanMergesChildren)
+{
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"file.txt").good());
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(first.c_str(), destination.c_str(), 0));
+  auto reader    = publish();
+  const auto dir = reader.findNode(destination.native());
+  ASSERT_TRUE(dir);
+  EXPECT_EQ(first.wstring() + L"\\", dir->target);
+  EXPECT_FALSE(reader.findNode((destination / L"sub").native()));
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(first.c_str(), destination.c_str(),
+                                              LINKFLAG_RECURSIVE));
+  EXPECT_TRUE(reader.findNode((destination / L"sub" / L"file.txt").native()));
+}
+
+TEST_F(StaticDirectoryLinkTest, RejectsExistingFileInPlaceOfNestedDirectory)
+{
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(first.c_str(), destination.c_str(), 0));
+  ASSERT_TRUE(usvfsVirtualLinkFile(REAL_FILEW, (destination / L"sub").c_str(), 0));
+  const BOOL linked = usvfsVirtualLinkDirectoryStatic(
+      first.c_str(), destination.c_str(), LINKFLAG_RECURSIVE);
+  const DWORD error = ::GetLastError();
+  EXPECT_FALSE(linked);
+  EXPECT_EQ(ERROR_INVALID_DATA, error);
+}
+}  // namespace

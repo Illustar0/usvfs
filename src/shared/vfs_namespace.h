@@ -14,6 +14,23 @@ struct VfsPublication
   std::string deltaShmPrefix;
 };
 
+// A scan owns its names until the merge. Only directories need full paths;
+// files inherit their parent's prefixes regardless of which mod owns that node.
+struct ScannedDirectory
+{
+  struct File
+  {
+    std::wstring name;
+    bool linkInverse;
+  };
+
+  std::wstring source;
+  std::wstring sourceKey;
+  std::wstring destinationKey;
+  std::vector<File> files;
+  std::vector<ScannedDirectory> directories;
+};
+
 // The host stages one mount at a time. Attached namespaces pin the generation they
 // opened, even while the host builds the next one. Never acquire a HookContext
 // lock from here: publication can run under shared context access.
@@ -25,6 +42,7 @@ public:
   bool isHost() const noexcept { return m_host; }
   VfsPublication ensurePublished();
   void clear();
+  bool mergeDirectory(const ScannedDirectory& directory, bool createTarget);
 
   bool addFile(std::wstring_view path, std::wstring_view target, VfsNodeFlags flags = 0,
                bool overwrite = true);
@@ -69,8 +87,10 @@ private:
   std::optional<DecodedChildEntry> lookup(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
   childrenOf(std::wstring_view path) const;
-  bool upsert(std::wstring_view path, std::wstring_view target, VfsNodeFlags flags,
-              bool overwrite);
+  bool setInverseLocked(std::wstring_view source, std::wstring_view target,
+                        bool overwrite);
+  bool upsertLocked(std::wstring_view path, std::wstring_view target,
+                    VfsNodeFlags flags, bool overwrite);
 
   mutable std::shared_mutex m_mutex;
   const std::string m_instance;

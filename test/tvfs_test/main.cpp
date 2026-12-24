@@ -108,30 +108,6 @@ private:
   std::unique_ptr<usvfs::HookContext> m_Context;
 };
 
-class USVFSTestAuto : public testing::Test
-{
-public:
-  void SetUp()
-  {
-    auto params = defaultUsvfsParams();
-    usvfsConnectVFS(params.get());
-    SHMLogger::create("usvfs");
-  }
-
-  void TearDown()
-  {
-    usvfsDisconnectVFS();
-
-    std::array<char, 1024> buffer;
-    while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
-      std::cout << buffer.data() << std::endl;
-    }
-    SHMLogger::free();
-  }
-
-private:
-};
-
 /*
 TEST_F(USVFSTest, CreateFileHookReportsCorrectErrorOnMissingFile)
 {
@@ -1241,129 +1217,6 @@ TEST_F(USVFSTestAuto, CanCreateMultipleLinks)
                      FILE_ATTRIBUTE_DIRECTORY);
 }
 
-TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)
-{
-  constexpr auto destination = LR"(C:\usvfs_link.exe)";
-  constexpr auto otherSource = LR"(C:\Windows\System32\kernel32.dll)";
-  ASSERT_TRUE(usvfsVirtualLinkFile(REAL_FILEW, destination, 0));
-
-  ::SetLastError(ERROR_SUCCESS);
-  const BOOL linked =
-      usvfsVirtualLinkFile(otherSource, destination, LINKFLAG_FAILIFEXISTS);
-  const DWORD error = ::GetLastError();
-  EXPECT_FALSE(linked);
-  EXPECT_EQ(ERROR_FILE_EXISTS, error);
-
-  char name[128]{};
-  usvfsGetCurrentVFSName(name, sizeof(name));
-  ASSERT_STREQ(R"(Local\usvfs_test_vfs_base_1)", name);
-  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
-  const auto file = reader.findNode(destination);
-  ASSERT_TRUE(file);
-  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
-  EXPECT_EQ(REAL_FILEW, file->target);
-  EXPECT_EQ(destination, reader.findInverse(REAL_FILEW));
-  EXPECT_FALSE(reader.findInverse(otherSource));
-
-  EXPECT_TRUE(usvfsVirtualLinkFile(otherSource, destination, 0));
-  const auto replacement = reader.findNode(destination);
-  ASSERT_TRUE(replacement);
-  EXPECT_FALSE(replacement->flags & ush::VFS_FLAG_DIRECTORY);
-  EXPECT_EQ(otherSource, replacement->target);
-  EXPECT_EQ(destination, reader.findInverse(otherSource));
-}
-
-TEST_F(USVFSTestAuto, VirtualLinkFileExcludesTrailingDotsFromInverseTree)
-{
-  constexpr auto source      = LR"(\\?\C:\test.)";
-  constexpr auto destination = LR"(C:\usvfs_link.txt)";
-  ASSERT_TRUE(usvfsVirtualLinkFile(source, destination, 0));
-  char name[128]{};
-  usvfsGetCurrentVFSName(name, sizeof(name));
-  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
-  const auto file = reader.findNode(destination);
-  ASSERT_TRUE(file);
-  EXPECT_EQ(source, file->target);
-  EXPECT_FALSE(reader.findInverse(LR"(C:\test.)"));
-  EXPECT_FALSE(reader.findInverse(LR"(C:\test)"));
-
-  constexpr auto executable = LR"(C:\app.ExE)";
-  constexpr auto library    = LR"(C:\plugin.DlL)";
-  ASSERT_TRUE(usvfsVirtualLinkFile(executable, LR"(C:\linked.exe)", 0));
-  ASSERT_TRUE(usvfsVirtualLinkFile(library, LR"(C:\linked.dll)", 0));
-  EXPECT_EQ(LR"(C:\linked.exe)", reader.findInverse(executable));
-  EXPECT_EQ(LR"(C:\linked.dll)", reader.findInverse(library));
-}
-
-TEST_F(USVFSTestAuto, VirtualLinkDirectoryStaticStoresModulesAsFiles)
-{
-  const auto library =
-      test::path_of_usvfs_lib(test::platform_dependant_executable("usvfs", "dll"));
-  const std::filesystem::path destination = LR"(C:\usvfs_modules)";
-  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(library.parent_path().c_str(),
-                                              destination.c_str(), LINKFLAG_RECURSIVE));
-
-  char name[128]{};
-  usvfsGetCurrentVFSName(name, sizeof(name));
-  auto reader = ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
-  const auto virtualFile = destination / library.filename();
-  const auto file        = reader.findNode(virtualFile.native());
-  ASSERT_TRUE(file);
-  EXPECT_FALSE(file->flags & ush::VFS_FLAG_DIRECTORY);
-  EXPECT_EQ(library.native(), file->target);
-  EXPECT_EQ(virtualFile.native(), reader.findInverse(library.native()));
-}
-
-TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedFile)
-{
-  const auto source =
-      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\data)");
-  ASSERT_TRUE(std::filesystem::is_regular_file(source / L"docs" / L"doc.skip"));
-  usvfsAddSkipFileSuffix(L".skip");
-  ON_BLOCK_EXIT([] {
-    usvfsClearSkipFileSuffixes();
-  });
-
-  EXPECT_FALSE(
-      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_data)",
-                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
-}
-
-TEST_F(USVFSTestAuto, RecursiveLinkFailsOnNestedSkippedDirectory)
-{
-  const auto source =
-      test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest\source\mods)");
-  ASSERT_TRUE(std::filesystem::is_directory(source / L"mod1" / L"docs"));
-  usvfsAddSkipDirectory(L"docs");
-  ON_BLOCK_EXIT([] {
-    usvfsClearSkipDirectories();
-  });
-
-  EXPECT_FALSE(
-      usvfsVirtualLinkDirectoryStatic(source.c_str(), LR"(C:\usvfs_mods)",
-                                      LINKFLAG_RECURSIVE | LINKFLAG_FAILIFSKIPPED));
-}
-
-TEST_F(USVFSTestAuto, RecursiveLinkPreservesNestedDirectoryConflict)
-{
-  const auto root = test::path_of_test_fixtures(LR"(usvfs_global_test\SkipFilesTest)");
-  const auto source      = root / L"source" / L"data";
-  const auto destination = root / L"expected" / L"data";
-  ASSERT_TRUE(std::filesystem::is_directory(source / L"docs"));
-  ASSERT_TRUE(std::filesystem::is_directory(destination / L"docs"));
-
-  // The verbatim path keeps the final dot for the top-level existence check.
-  // The normalized tree key then makes the recursive call see the real docs directory.
-  const auto verbatim = extendedLengthPath((destination / L".").wstring());
-  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(verbatim.c_str()));
-  ::SetLastError(ERROR_SUCCESS);
-  const BOOL linked = usvfsVirtualLinkDirectoryStatic(
-      source.c_str(), verbatim.c_str(), LINKFLAG_RECURSIVE | LINKFLAG_FAILIFEXISTS);
-  const DWORD error = ::GetLastError();
-  EXPECT_FALSE(linked);
-  EXPECT_EQ(ERROR_FILE_EXISTS, error);
-}
-
 TEST_F(USVFSTestAuto, FileLinkedThroughShortNamePathIsFoundThroughBothForms)
 {
   const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);
@@ -1381,6 +1234,7 @@ TEST_F(USVFSTestAuto, FileLinkedThroughShortNamePathIsFoundThroughBothForms)
 
 TEST_F(USVFSTestAuto, DirectoryLinkedThroughShortNamePathIsListedThroughBothForms)
 {
+  usvfsInitLogging();
   const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);
   if (shortDirectory == ALIASED_DIRW) {
     GTEST_SKIP() << ALIASED_DIRW << " has no 8.3 alias";

@@ -221,18 +221,41 @@ void StagingTree::clear()
   m_inverse.clear();
 }
 
+namespace
+{
+  template <typename Node>
+  Node* findFrom(Node* parent, std::wstring_view path) noexcept
+  {
+    VfsPathComponents parts(path);
+    for (auto name = parts.next(); !name.empty(); name = parts.next()) {
+      const auto found = parent->children.find(name);
+      if (found == parent->children.end()) {
+        return nullptr;
+      }
+      parent = found->second.get();
+    }
+    return parent;
+  }
+}  // namespace
+
 const StagingNode* StagingTree::findNode(std::wstring_view path) const noexcept
 {
-  VfsPathComponents parts(path);
-  const auto* parent = &m_root;
-  for (auto name = parts.next(); !name.empty(); name = parts.next()) {
-    const auto found = parent->children.find(name);
-    if (found == parent->children.end()) {
-      return nullptr;
+  return findFrom(&m_root, path);
+}
+
+StagingNode* StagingTree::mergeDirectory(StagingNode* parent,
+                                         std::wstring_view pathOrName,
+                                         std::wstring_view target, bool createTarget)
+{
+  // Earlier mods own directory targets. Later mods still contribute children.
+  if (!createTarget) {
+    if (auto* existing = findFrom(parent ? parent : &m_root, pathOrName)) {
+      return (existing->flags & VFS_FLAG_DIRECTORY) ? existing : nullptr;
     }
-    parent = found->second.get();
   }
-  return parent;
+  const auto flags = createTarget ? VFS_FLAG_CREATETARGET : VfsNodeFlags{0};
+  return parent ? addChildDirectory(parent, pathOrName, target, flags, createTarget)
+                : addDirectory(pathOrName, target, flags, createTarget);
 }
 
 std::optional<std::wstring>

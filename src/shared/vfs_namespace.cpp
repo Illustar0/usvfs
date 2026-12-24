@@ -262,10 +262,76 @@ VfsNamespace::listDirectoryChildren(std::wstring_view path) const
   return childrenOf(path);
 }
 
-bool VfsNamespace::upsert(std::wstring_view path, std::wstring_view target,
-                          VfsNodeFlags flags, bool overwrite)
+bool VfsNamespace::mergeDirectory(const ScannedDirectory& directory, bool createTarget)
 {
+  // Scan before taking this lock. Staging pointers are valid only until the next
+  // clear or publication, and must never escape the merge.
   std::unique_lock lock(m_mutex);
+  const VfsNodeFlags flags =
+      VFS_FLAG_DIRECTORY | (createTarget ? VFS_FLAG_CREATETARGET : 0);
+  const auto merge = [&](auto& self, const ScannedDirectory& dir,
+                         StagingNode* parent) -> bool {
+    const auto& key      = dir.destinationKey;
+    auto source          = childPath(dir.source, {});
+    StagingNode* current = nullptr;
+    if (m_frozen) {
+      if (!upsertLocked(key, source, flags, createTarget)) {
+        const auto existing = lookup(key);
+        if (createTarget || !existing || !(existing->flags & VFS_FLAG_DIRECTORY)) {
+          return false;
+        }
+      }
+    } else {
+      const auto pathOrName =
+          parent ? std::wstring_view(key).substr(key.find_last_of(L'\\') + 1)
+                 : std::wstring_view(key);
+      current = m_staging.mergeDirectory(parent, pathOrName, source, createTarget);
+      if (!current) {
+        return false;
+      }
+      if (!m_tombstones.empty()) {
+        m_tombstones.erase(normalizeVfsPathKey(key));
+      }
+    }
+
+    const auto prefixSize = source.size();
+    for (const auto& file : dir.files) {
+      source.resize(prefixSize);
+      source.append(file.name);
+      std::wstring destination;
+      if (m_frozen || file.linkInverse || !m_tombstones.empty()) {
+        destination = childPath(key, file.name);
+      }
+      if (m_frozen) {
+        if (!upsertLocked(destination, source, 0, true)) {
+          return false;
+        }
+      } else {
+        if (!m_staging.addChildFile(current, file.name, source)) {
+          return false;
+        }
+        if (!m_tombstones.empty()) {
+          m_tombstones.erase(normalizeVfsPathKey(destination));
+        }
+      }
+      if (file.linkInverse &&
+          !setInverseLocked(childPath(dir.sourceKey, file.name), destination, true)) {
+        return false;
+      }
+    }
+    for (const auto& child : dir.directories) {
+      if (!self(self, child, current)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return merge(merge, directory, nullptr);
+}
+
+bool VfsNamespace::upsertLocked(std::wstring_view path, std::wstring_view target,
+                                VfsNodeFlags flags, bool overwrite)
+{
   const bool directory = (flags & VFS_FLAG_DIRECTORY) != 0;
   if (m_frozen) {
     if (!overwrite && lookup(path)) {
@@ -288,13 +354,15 @@ bool VfsNamespace::upsert(std::wstring_view path, std::wstring_view target,
 bool VfsNamespace::addFile(std::wstring_view path, std::wstring_view target,
                            VfsNodeFlags flags, bool overwrite)
 {
-  return upsert(path, target, flags & ~VFS_FLAG_DIRECTORY, overwrite);
+  std::unique_lock lock(m_mutex);
+  return upsertLocked(path, target, flags & ~VFS_FLAG_DIRECTORY, overwrite);
 }
 
 bool VfsNamespace::addDirectory(std::wstring_view path, std::wstring_view target,
                                 VfsNodeFlags flags, bool overwrite)
 {
-  return upsert(path, target, flags | VFS_FLAG_DIRECTORY, overwrite);
+  std::unique_lock lock(m_mutex);
+  return upsertLocked(path, target, flags | VFS_FLAG_DIRECTORY, overwrite);
 }
 
 bool VfsNamespace::addChildFile(std::wstring_view parent, std::wstring_view name,
@@ -315,6 +383,12 @@ bool VfsNamespace::setInverse(std::wstring_view source, std::wstring_view target
                               bool overwrite)
 {
   std::unique_lock lock(m_mutex);
+  return setInverseLocked(source, target, overwrite);
+}
+
+bool VfsNamespace::setInverseLocked(std::wstring_view source, std::wstring_view target,
+                                    bool overwrite)
+{
   if (!m_frozen) {
     return m_staging.setInverse(source, target, overwrite);
   }

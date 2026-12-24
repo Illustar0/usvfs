@@ -50,6 +50,27 @@ public:
 private:
 };
 
+class USVFSTestAuto : public testing::Test
+{
+public:
+  void SetUp() override
+  {
+    auto params = defaultUsvfsParams();
+    usvfsConnectVFS(params.get());
+    SHMLogger::create("usvfs");
+  }
+
+  void TearDown() override
+  {
+    usvfsDisconnectVFS();
+    std::array<char, 1024> buffer;
+    while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
+      std::cout << buffer.data() << std::endl;
+    }
+    SHMLogger::free();
+  }
+};
+
 // small wrapper to call usvfs::hook_NtOpenFile with a path
 //
 // at some point in time, changes were made to USVFS such that calling a hooked

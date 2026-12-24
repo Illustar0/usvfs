@@ -53,6 +53,9 @@ public:
                                  std::wstring_view target,
                                  VfsNodeFlags flags = VFS_FLAG_DIRECTORY,
                                  bool overwrite     = true);
+  // A null parent starts a mount at a full path. Descendants use just their name.
+  StagingNode* mergeDirectory(StagingNode* parent, std::wstring_view pathOrName,
+                              std::wstring_view target, bool createTarget);
   bool removeNode(std::wstring_view virtualPath, std::wstring_view expectedTarget = {});
   void clear();
   const StagingNode* findNode(std::wstring_view virtualPath) const noexcept;
