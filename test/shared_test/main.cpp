@@ -261,6 +261,28 @@ TEST(DosPathTest, RejectsNtPathToNoDriveOrShare)
   EXPECT_EQ(std::nullopt, dosForm(DosPath::fromNt(LR"(C:\dir)")));
 }
 
+TEST(DosPathTest, DeviceRelativePathOmitsTheDriveLetterAndColon)
+{
+  const auto root = DosPath::fromNt(LR"(\??\C:\)");
+  ASSERT_TRUE(root);
+  EXPECT_EQ(LR"(\)", root->deviceRelativePath());
+
+  const auto file = DosPath::fromNt(LR"(\??\C:\dir\file.txt)");
+  ASSERT_TRUE(file);
+  EXPECT_EQ(LR"(\dir\file.txt)", file->deviceRelativePath());
+}
+
+TEST(DosPathTest, DeviceRelativePathKeepsTheUncServerAndShare)
+{
+  const auto root = DosPath::fromNt(LR"(\??\UNC\server\share)");
+  ASSERT_TRUE(root);
+  EXPECT_EQ(LR"(\server\share)", root->deviceRelativePath());
+
+  const auto file = DosPath::fromNt(LR"(\??\UNC\server\share\dir\file.txt)");
+  ASSERT_TRUE(file);
+  EXPECT_EQ(LR"(\server\share\dir\file.txt)", file->deviceRelativePath());
+}
+
 TEST(DosPathTest, ConvertsToNtPath)
 {
   EXPECT_EQ(LR"(\??\C:\dir)", DosPath::fromWin32(LR"(C:\dir)")->ntPath());

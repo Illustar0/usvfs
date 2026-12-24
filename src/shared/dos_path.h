@@ -57,6 +57,10 @@ public:
   // length
   std::wstring ntPath() const;
 
+  // FILE_NAME_INFORMATION names files relative to the volume or to \Device\Mup,
+  // so a UNC name retains the server and share. The view borrows this path.
+  std::wstring_view deviceRelativePath() const;
+
   // The form the Win32 file functions take this path in, in any process: str() itself
   // while they take it as it is, else verbatimWin32Path().
   std::wstring win32Path() const;

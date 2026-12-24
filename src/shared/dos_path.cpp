@@ -201,6 +201,11 @@ std::wstring DosPath::ntPath() const
                  : std::wstring(ntPrefix) + m_path;
 }
 
+std::wstring_view DosPath::deviceRelativePath() const
+{
+  return std::wstring_view(m_path).substr(isUnc() ? 1 : 2);
+}
+
 std::wstring DosPath::win32Path() const
 {
   // the file functions would normalize a path such as "C:\a\..\b", which only the

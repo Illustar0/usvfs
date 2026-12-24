@@ -19,6 +19,7 @@
 
 #include "tvfs_test.h"
 #include <algorithm>
+#include <cstddef>
 #include <fstream>
 #include <hookcontext.h>
 #include <hooks/kernel32.h>
@@ -145,6 +146,35 @@ TEST_F(NtCreateFileTest, DriveAndLocalAdministrativeShareReadTheMappedFile)
     SCOPED_TRACE(path);
     ASSERT_EQ(STATUS_SUCCESS, open(path));
     expectContents("mapped");
+  }
+}
+
+TEST_F(NtCreateFileTest, NameQueriesReportTheDeviceRelativeUncPath)
+{
+  const auto target = mod / L"plugin.ini";
+  ASSERT_TRUE(std::ofstream(target).good());
+  ASSERT_TRUE(
+      context->vfs().addFile(LR"(\\server\share\dir\virtual.ini)", target.native()));
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\UNC\server\share\dir\virtual.ini)"));
+  ASSERT_TRUE(opened);
+
+  constexpr std::wstring_view expected = LR"(\server\share\dir\virtual.ini)";
+  constexpr auto nameBytes             = expected.size() * sizeof(WCHAR);
+  constexpr auto headerSize            = offsetof(FILE_NAME_INFORMATION, FileName);
+  for (const auto infoClass : {FileNameInformation, FileNormalizedNameInformation}) {
+    SCOPED_TRACE(infoClass);
+    alignas(FILE_NAME_INFORMATION) std::byte buffer[1024]{};
+    IO_STATUS_BLOCK status{};
+    const auto result = usvfs::hook_NtQueryInformationFile(
+        opened.get(), &status, buffer, sizeof(buffer), infoClass);
+    ASSERT_EQ(STATUS_SUCCESS, result);
+    EXPECT_EQ(STATUS_SUCCESS, status.Status);
+    EXPECT_EQ(headerSize + nameBytes, status.Information);
+    const auto* info = reinterpret_cast<const FILE_NAME_INFORMATION*>(buffer);
+    ASSERT_LE(info->FileNameLength, sizeof(buffer) - headerSize);
+    EXPECT_EQ(nameBytes, info->FileNameLength);
+    EXPECT_EQ(expected,
+              std::wstring_view(info->FileName, info->FileNameLength / sizeof(WCHAR)));
   }
 }
 

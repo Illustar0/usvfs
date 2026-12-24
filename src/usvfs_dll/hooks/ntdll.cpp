@@ -437,17 +437,21 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationFile(
     }
 
     if (redir.redirected) {
-      auto requiredLength = prefixStructLength + 2 * (trackerInfo.size() - 6);
+      const auto path = ush::DosPath::fromNt(
+          std::wstring_view(static_cast<LPCWSTR>(trackerInfo), trackerInfo.size()));
+      if (!path) {
+        return res;
+      }
+      const auto name           = path->deviceRelativePath();
+      const auto nameBytes      = name.size() * sizeof(WCHAR);
+      const auto requiredLength = prefixStructLength + nameBytes;
       if (Length < requiredLength) {
         res = STATUS_BUFFER_OVERFLOW;
       } else {
-        // strip the \??\X: prefix (X being the drive name)
-        LPCWSTR filenameFixed = static_cast<LPCWSTR>(trackerInfo) + 6;
-
         // not using SetInfoFilename because the length is not set and we do not need to
         // 0-out the memory here
-        info->FileNameLength = static_cast<ULONG>((trackerInfo.size() - 6) * 2);
-        wmemcpy(info->FileName, filenameFixed, trackerInfo.size() - 6);
+        info->FileNameLength = static_cast<ULONG>(nameBytes);
+        wmemcpy(info->FileName, name.data(), name.size());
         res = STATUS_SUCCESS;
 
         // update status block, Information is the number of bytes written, basically
