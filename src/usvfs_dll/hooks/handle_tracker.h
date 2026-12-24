@@ -1,7 +1,11 @@
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <ntdll_declarations.h>
@@ -22,18 +26,49 @@ public:
   using handle_type = HANDLE;
   using info_type   = usvfs::UnicodeString;
 
+  struct Entry
+  {
+    explicit Entry(info_type openedPath) : path(std::move(openedPath)) {}
+
+    const info_type path;
+
+    // Serialize the first probe for this handle only. A query keeps its name
+    // alive across a context change, independently of the registry slot.
+    std::shared_ptr<const std::wstring>
+    objectName(std::uint64_t generation,
+               std::wstring (*resolve)(std::wstring_view)) const
+    {
+      std::lock_guard lock(m_mutex);
+      if (!m_name || m_contextGeneration != generation) {
+        const std::wstring_view text(static_cast<LPCWSTR>(path), path.size());
+        m_name              = std::make_shared<const std::wstring>(resolve(text));
+        m_contextGeneration = generation;
+      }
+      return m_name;
+    }
+
+  private:
+    mutable std::mutex m_mutex;
+    mutable std::uint64_t m_contextGeneration = 0;
+    mutable std::shared_ptr<const std::wstring> m_name;
+  };
+
   HandleTracker() { insert_current_directory(); }
+
+  std::shared_ptr<const Entry> find(handle_type handle) const
+  {
+    return m_paths.find(handle);
+  }
 
   info_type lookup(handle_type handle) const
   {
-    // copied out of the shared path, after the lock of the registry is released
-    const auto info = m_paths.find(handle);
-    return info ? *info : info_type();
+    const auto entry = find(handle);
+    return entry ? entry->path : info_type();
   }
 
   void insert(handle_type handle, info_type info)
   {
-    m_paths.insert(handle, std::make_shared<const info_type>(std::move(info)));
+    m_paths.insert(handle, std::make_shared<const Entry>(std::move(info)));
   }
 
   // Wait-free, so that NtClose can call it wherever it is called (see HandleRegistry).
@@ -61,7 +96,7 @@ private:
     }
   }
 
-  HandleRegistry<const info_type> m_paths;
+  HandleRegistry<const Entry> m_paths;
 };
 
 // Never destroyed, so that hooks still running while the DLL unloads do not touch a

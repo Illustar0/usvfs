@@ -1,6 +1,10 @@
 #include "ntdll.h"
 
+#include <algorithm>
 #include <boost/filesystem.hpp>
+#include <cstddef>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -40,7 +44,7 @@ public:
 
   RedirectionInfo() {}
   RedirectionInfo(UnicodeString path, bool redirected)
-      : path(path), redirected(redirected)
+      : path(std::move(path)), redirected(redirected)
   {}
 };
 
@@ -84,27 +88,25 @@ RedirectionInfo applyReroute(const usvfs::HookContext::ConstPtr& context,
                              const usvfs::HookCallContext& callContext,
                              const UnicodeString& inPath)
 {
-  RedirectionInfo result(inPath, false);
   if (!callContext.active()) {
-    return result;
+    return {inPath, false};
   }
   // a name relative to a directory handle the hooks do not track names no path the
   // redirection tree holds
   const auto path = ush::DosPath::fromNt(
       std::wstring_view(static_cast<LPCWSTR>(inPath), inPath.size()));
   if (!path) {
-    return result;
+    return {inPath, false};
   }
 
   const auto node = context->vfs().findNode(usvfs::treeKeyOf(*path));
   if (!node || (node->flags & ush::VFS_FLAG_DUMMY) || node->target.empty()) {
-    return result;
+    return {inPath, false};
   }
-  const auto reroutedPath = ush::DosPath::fromFullPath(node->target);
-  if (reroutedPath) {
-    result = RedirectionInfo(reroutedPath->ntPath(), true);
+  if (const auto reroutedPath = ush::DosPath::fromFullPath(node->target)) {
+    return {reroutedPath->ntPath(), true};
   }
-  return result;
+  return {inPath, false};
 }
 
 RedirectionInfo applyReroute(const usvfs::CreateRerouter& rerouter,
@@ -240,16 +242,26 @@ static std::optional<std::wstring> existingObjectNameOf(std::wstring_view path)
     void operator()(HANDLE file) const noexcept { ::NtClose(file); }
   };
   const std::unique_ptr<void, NtCloseDeleter> probe(handle);
-  std::vector<char> buffer(sizeof(OBJECT_NAME_INFORMATION) +
-                           std::numeric_limits<USHORT>::max() + 1);
-  const NTSTATUS queried =
-      ::NtQueryObject(probe.get(), ObjectNameInformation, buffer.data(),
-                      static_cast<ULONG>(buffer.size()), nullptr);
+  alignas(OBJECT_NAME_INFORMATION) std::byte stackBuffer[4096];
+  ULONG requiredBytes = 0;
+  NTSTATUS queried =
+      ::NtQueryObject(probe.get(), ObjectNameInformation, stackBuffer,
+                      static_cast<ULONG>(sizeof(stackBuffer)), &requiredBytes);
+  std::unique_ptr<std::byte[]> heapBuffer;
+  if (queried == STATUS_BUFFER_OVERFLOW || queried == STATUS_INFO_LENGTH_MISMATCH) {
+    static_assert(alignof(OBJECT_NAME_INFORMATION) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+    const auto heapBytes =
+        std::max<size_t>(requiredBytes, sizeof(OBJECT_NAME_INFORMATION) +
+                                            std::numeric_limits<USHORT>::max() + 1);
+    heapBuffer = std::make_unique_for_overwrite<std::byte[]>(heapBytes);
+    queried    = ::NtQueryObject(probe.get(), ObjectNameInformation, heapBuffer.get(),
+                                 static_cast<ULONG>(heapBytes), nullptr);
+  }
   if (queried < 0) {
     return std::nullopt;
   }
-  const auto* information =
-      reinterpret_cast<const OBJECT_NAME_INFORMATION*>(buffer.data());
+  const auto* information = reinterpret_cast<const OBJECT_NAME_INFORMATION*>(
+      heapBuffer ? heapBuffer.get() : stackBuffer);
   return std::wstring(information->Name.Buffer,
                       information->Name.Length / sizeof(wchar_t));
 }
@@ -307,15 +319,19 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryObject(
   if ((res == STATUS_SUCCESS || res == STATUS_BUFFER_OVERFLOW ||
        (res == STATUS_INFO_LENGTH_MISMATCH && ReturnLength)) &&
       (ObjectInformationClass == ObjectNameInformation)) {
-    const auto trackerInfo = ntdllHandleTracker.lookup(Handle);
-    const auto redir       = applyReroute(READ_CONTEXT(), callContext, trackerInfo);
+    const auto entry = ntdllHandleTracker.find(Handle);
+    if (!entry) {
+      return res;
+    }
+    // A handle can outlive its mapping. Only the virtual name is cached.
+    const auto redir = applyReroute(READ_CONTEXT(), callContext, entry->path);
 
     OBJECT_NAME_INFORMATION* info =
         reinterpret_cast<OBJECT_NAME_INFORMATION*>(ObjectInformation);
 
     if (redir.redirected) {
-      const std::wstring buffer = objectNameOf(
-          std::wstring_view(static_cast<LPCWSTR>(trackerInfo), trackerInfo.size()));
+      const auto name    = entry->objectName(HookContext::generation(), objectNameOf);
+      const auto& buffer = *name;
 
       const auto requiredLength =
           sizeof(OBJECT_NAME_INFORMATION) + (buffer.size() + 1) * sizeof(WCHAR);
@@ -349,7 +365,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryObject(
                       .PARAMWRAP(res)
                       .PARAM(ObjectInformationLength)
                       .addParam("return_length", ReturnLength ? *ReturnLength : -1)
-                      .addParam("tracker_path", trackerInfo)
+                      .addParam("tracker_path", entry->path)
                       .PARAM(ObjectInformationClass)
                       .PARAM(redir.redirected)
                       .PARAM(redir.path);

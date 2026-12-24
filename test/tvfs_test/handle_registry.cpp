@@ -287,6 +287,30 @@ TEST(HandleRegistryTest, ErasesWhileAnotherThreadHoldsTheProcessHeap)
 // The deadlock of a game under pr99-alpha.5: a thread erasing a handle held the tracker
 // lock while freeing into the process heap, whose lock another thread held while it
 // closed a handle, and so waited for the tracker lock.
+TEST(HandleTrackerTest, ReusedHandleGetsFreshObjectNameAfterDeferredErase)
+{
+  HandleTracker tracker;
+  const auto handle  = reinterpret_cast<HANDLE>(0x1230);
+  const auto resolve = [](std::wstring_view path) {
+    return std::wstring(path);
+  };
+  tracker.insert(handle, usvfs::UnicodeString(L"first"));
+  auto entry = tracker.find(handle);
+  ASSERT_TRUE(entry);
+  const auto first = entry->objectName(1, resolve);
+  ASSERT_TRUE(first);
+  entry.reset();
+  tracker.erase(handle);
+  EXPECT_FALSE(tracker.find(handle));
+  tracker.insert(handle, usvfs::UnicodeString(L"second"));
+  const auto replacement = tracker.find(handle);
+  ASSERT_TRUE(replacement);
+  const auto second = replacement->objectName(1, resolve);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(L"second", *second);
+  EXPECT_EQ(L"first", *first);
+}
+
 TEST(HandleTrackerTest, ErasesWhileAnInsertWaitsForTheLockedProcessHeap)
 {
   HandleTracker tracker;

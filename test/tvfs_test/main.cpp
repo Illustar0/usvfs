@@ -1240,6 +1240,93 @@ DWORD WINAPI closeParentDuringFileTypeQuery(HANDLE file)
 }
 }  // namespace
 
+TEST_F(USVFSTest, NtQueryObjectReflectsMappingRemovalAndContextReplacement)
+{
+  auto params = defaultUsvfsParams();
+  std::unique_ptr<usvfs::HookContext> context(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_TRUE(context);
+  const auto root = openTrackedPath(NtOpenApi::NtOpenFile, nullptr,
+                                    LR"(\??\C:\Users\Public)", FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(root);
+  const auto expected = objectNameOf(root.get(), ::NtQueryObject) + L"\\virtual.ini";
+  constexpr auto path = LR"(C:\Users\Public\virtual.ini)";
+  ASSERT_TRUE(context->vfs().addFile(path, REAL_FILEW));
+  const auto file = openTrackedPath(NtOpenApi::NtOpenFile, root.get(), L"virtual.ini",
+                                    FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file);
+  const auto physical = objectNameOf(file.get(), ::NtQueryObject);
+  ASSERT_NE(expected, physical);
+
+  ULONG required = 0;
+  ASSERT_EQ(STATUS_INFO_LENGTH_MISMATCH,
+            usvfs::hook_NtQueryObject(file.get(), ObjectNameInformation, nullptr, 0,
+                                      &required));
+  ASSERT_EQ(sizeof(OBJECT_NAME_INFORMATION) + (expected.size() + 1) * sizeof(WCHAR),
+            required);
+  std::vector<std::byte> buffer(required);
+  ULONG returned = 0;
+  ASSERT_EQ(STATUS_SUCCESS,
+            usvfs::hook_NtQueryObject(file.get(), ObjectNameInformation, buffer.data(),
+                                      required, &returned));
+  EXPECT_EQ(required, returned);
+  const auto& name =
+      reinterpret_cast<const OBJECT_NAME_INFORMATION*>(buffer.data())->Name;
+  ASSERT_EQ(expected.size() * sizeof(WCHAR), name.Length);
+  EXPECT_EQ(expected, std::wstring_view(name.Buffer, name.Length / sizeof(WCHAR)));
+  ASSERT_TRUE(context->vfs().removeMapping(path));
+  EXPECT_EQ(physical, objectNameOf(file.get(), usvfs::hook_NtQueryObject));
+  context.reset();
+  context.reset(usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_TRUE(context);
+  ASSERT_TRUE(context->vfs().addFile(path, REAL_FILEW));
+  EXPECT_EQ(expected, objectNameOf(file.get(), usvfs::hook_NtQueryObject));
+}
+
+TEST_F(USVFSLongPathTest, NtQueryObjectReturnsTheSameVirtualNameAcrossThreads)
+{
+  const auto root = openTrackedPath(NtOpenApi::NtOpenFile, nullptr,
+                                    L"\\??\\" + dataDir(), FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(root);
+  const auto expected = objectNameOf(root.get(), ::NtQueryObject) + L"\\virtual.ini";
+  ASSERT_TRUE(vfs().addFile(dataDir() + L"\\virtual.ini", REAL_FILEW));
+  const auto file = openTrackedPath(NtOpenApi::NtOpenFile, root.get(), L"virtual.ini",
+                                    FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file);
+  constexpr int readers = 4;
+  std::barrier start(readers);
+  std::vector<std::jthread> workers;
+  for (int index = 0; index < readers; ++index) {
+    workers.emplace_back([&] {
+      start.arrive_and_wait();
+      for (int round = 0; round < 8; ++round) {
+        EXPECT_EQ(expected, objectNameOf(file.get(), usvfs::hook_NtQueryObject));
+      }
+    });
+  }
+}
+
+TEST_F(USVFSLongPathTest, NtQueryObjectReturnsCompleteNameBelowLongAncestor)
+{
+  auto parent = m_longDir;
+  while (parent.size() <= 2048) {
+    parent += L"\\" + std::wstring(200, L'x');
+  }
+  createDirectories(parent);
+  const auto directory = openTrackedPath(NtOpenApi::NtOpenFile, nullptr,
+                                         L"\\??\\" + parent, FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(directory);
+  const auto parentName = objectNameOf(directory.get(), ::NtQueryObject);
+  ASSERT_GT(parentName.size() * sizeof(WCHAR), 4096u);
+  const auto path = parent + L"\\virtual.ini";
+  ASSERT_TRUE(vfs().addFile(path, REAL_FILEW));
+  const auto file = openTrackedPath(NtOpenApi::NtOpenFile, nullptr, L"\\??\\" + path,
+                                    FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file);
+  EXPECT_EQ(parentName + L"\\virtual.ini",
+            objectNameOf(file.get(), usvfs::hook_NtQueryObject));
+}
+
 TEST_F(USVFSLongPathTest, TracksVirtualNamesThroughChainedRelativeOpens)
 {
   const auto directory = dataDir() + L"\\Virtual";
