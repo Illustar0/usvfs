@@ -62,6 +62,15 @@ public:
     return good;
   }
 
+  void clear()
+  {
+    std::unique_lock lock(m_mutex);
+    for (auto& directory : m_perDrive) {
+      directory.clear();
+    }
+    m_currentDrive = -1;
+  }
+
 private:
   static bool getDriveIndex(const wchar_t* path, int& index)
   {
@@ -80,6 +89,12 @@ private:
 };
 
 CurrentDirectoryTracker k32CurrentDirectoryTracker;
+
+void usvfs::clearDirectoryTrackers()
+{
+  k32CurrentDirectoryTracker.clear();
+  k32FakeDirTracker.clear();
+}
 
 std::wstring usvfs::trackedCurrentDirectory(const wchar_t* path)
 {

@@ -21,6 +21,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "hookcontext.h"
 #include "exceptionex.h"
 #include "hookcallcontext.h"
+#include "hooks/kernel32.h"
 #include "loghelpers.h"
 #include "usvfs.h"
 #include <shared_memory.h>
@@ -79,6 +80,7 @@ HookContext::~HookContext()
 {
   spdlog::get("usvfs")->info("releasing hook context");
 
+  clearDirectoryTrackers();
   s_Instance = nullptr;
 }
 

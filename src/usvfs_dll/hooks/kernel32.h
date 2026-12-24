@@ -6,6 +6,8 @@
 namespace usvfs
 {
 
+void clearDirectoryTrackers();
+
 DLLEXPORT BOOL WINAPI hook_GetFileAttributesExA(LPCSTR lpFileName,
                                                 GET_FILEEX_INFO_LEVELS fInfoLevelId,
                                                 LPVOID lpFileInformation);

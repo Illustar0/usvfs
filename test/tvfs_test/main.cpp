@@ -508,9 +508,41 @@ static void expectWideAttributeError(LPCWSTR path, DWORD expected)
   EXPECT_EQ(expected, extendedError);
 }
 
-TEST(CurrentDirectoryTest, WideAttributesUseTrackedDirectoryForPhysicalAndVirtualFiles)
+class CurrentDirectoryTest : public USVFSTest
+{};
+
+TEST_F(CurrentDirectoryTest, NewSessionResolvesDriveRelativePathsLikeWindows)
 {
-  usvfsInitLogging();
+  test::TemporaryDirectory target{L"usvfs_cwd_"};
+  auto params = defaultUsvfsParams("usvfs_cwd_session");
+  std::unique_ptr<usvfs::HookContext> context(
+      usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_NE(nullptr, context);
+  RestoreCurrentDirectory restore;
+  const auto directory = test::path(LR"(X:\)") / target.root.filename();
+  ASSERT_TRUE(context->vfs().addDirectory(directory.native(), target.root.native()));
+  ASSERT_TRUE(usvfs::hook_SetCurrentDirectoryW(directory.c_str()));
+
+  constexpr auto relative = L"X:file.txt";
+  wchar_t tracked[MAX_PATH]{};
+  ASSERT_NE(0UL, usvfs::hook_GetFullPathNameW(relative, MAX_PATH, tracked, nullptr));
+  ASSERT_EQ(directory / L"file.txt", test::path(tracked));
+
+  context.reset();
+  context.reset(usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+  ASSERT_NE(nullptr, context);
+  const auto expected = winapi::wide::getFullPathName(relative).first;
+  ASSERT_FALSE(expected.empty());
+  std::wstring resolved(expected.size() + 1, L'\0');
+  const DWORD length = usvfs::hook_GetFullPathNameW(
+      relative, static_cast<DWORD>(resolved.size()), resolved.data(), nullptr);
+  EXPECT_EQ(expected.size(), length);
+  EXPECT_EQ(expected, resolved.c_str());
+}
+
+TEST_F(CurrentDirectoryTest,
+       WideAttributesUseTrackedDirectoryForPhysicalAndVirtualFiles)
+{
   auto params = defaultUsvfsParams("usvfs_attribute_cwd");
   std::unique_ptr<usvfs::HookContext> context(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
@@ -530,9 +562,8 @@ TEST(CurrentDirectoryTest, WideAttributesUseTrackedDirectoryForPhysicalAndVirtua
   expectWideAttributes(virtualName, REAL_FILEW);
 }
 
-TEST(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
+TEST_F(CurrentDirectoryTest, ConcurrentDriveChangesKeepRelativePathsConsistent)
 {
-  usvfsInitLogging();
   auto params = defaultUsvfsParams("usvfs_cwd_test");
   std::unique_ptr<usvfs::HookContext> context(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));

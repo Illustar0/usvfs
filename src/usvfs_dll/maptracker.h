@@ -136,6 +136,12 @@ public:
     return m_map.erase(fromPath);
   }
 
+  void clear()
+  {
+    std::unique_lock lock(m_mutex);
+    m_map.clear();
+  }
+
 private:
   mutable std::shared_mutex m_mutex;
   std::unordered_map<std::wstring, std::wstring, shared::NtCiHash, shared::NtCiEqual>
