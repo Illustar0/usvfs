@@ -483,8 +483,8 @@ public:
   {
     {
       auto res = create(context, callContext, inPath);
-      if (res.wasRerouted() || !interestingPath(inPath) || !callContext.active() ||
-          pathExists(inPath))
+      if (!res.newReroute() && (res.wasRerouted() || !interestingPath(inPath) ||
+                                !callContext.active() || pathExists(inPath)))
         return std::move(res);
     }
     return createNew(context, callContext, inPath, createPath, securityAttributes);
@@ -511,7 +511,7 @@ private:
                     bool inverse)
   {
     m_RealPath = treeKeyOf(path);
-    if (const auto deleted = vfs.findRecreateTarget(m_RealPath)) {
+    if (const auto deleted = vfs.findTombstone(m_RealPath)) {
       rerouteTo(*deleted);
       m_NewReroute = wasRerouted();
     } else if (inverse) {
@@ -578,11 +578,11 @@ public:
     };
     Open open = Open::existing;
 
-    // Notice since we are calling our patched GetFileAttributesW here this will also
-    // check virtualized paths
-    DWORD virtAttr = GetFileAttributesW(lpFileName);
-    bool isFile    = virtAttr != INVALID_FILE_ATTRIBUTES &&
-                     (virtAttr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    m_reroute            = RerouteW::create(context, callContext, lpFileName);
+    const DWORD virtAttr = m_reroute.newReroute() ? INVALID_FILE_ATTRIBUTES
+                                                  : GetFileAttributesW(lpFileName);
+    bool isFile          = virtAttr != INVALID_FILE_ATTRIBUTES &&
+                           (virtAttr & FILE_ATTRIBUTE_DIRECTORY) == 0;
     m_isDir =
         virtAttr != INVALID_FILE_ATTRIBUTES && (virtAttr & FILE_ATTRIBUTE_DIRECTORY);
 
@@ -623,11 +623,9 @@ public:
 
     if (m_isDir && pathIsDirectory(lpFileName))
       m_reroute = RerouteW::noReroute(lpFileName);
-    else
-      m_reroute = RerouteW::create(context, callContext, lpFileName);
 
     if (m_reroute.wasRerouted() && open == Open::create &&
-        pathIsDirectory(m_reroute.fileName()))
+        (m_reroute.newReroute() || pathIsDirectory(m_reroute.fileName())))
       m_reroute = RerouteW::createNew(context, callContext, lpFileName, true,
                                       lpSecurityAttributes);
 

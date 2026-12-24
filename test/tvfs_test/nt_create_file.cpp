@@ -25,6 +25,7 @@
 #include <hooks/kernel32.h>
 #include <test_helpers.h>
 #include <unicodestring.h>
+#include <usvfsparametersprivate.h>
 #include <vector>
 
 namespace
@@ -58,6 +59,7 @@ protected:
   }
 
   static constexpr ULONG fileOpen   = 1;
+  static constexpr ULONG fileCreate = 2;
   static constexpr ULONG fileOpenIf = 3;
 
   NTSTATUS open(const std::wstring& ntPath, ULONG disposition = fileOpen,
@@ -70,7 +72,7 @@ protected:
                                  OBJ_CASE_INSENSITIVE};
     IO_STATUS_BLOCK status{};
     HANDLE handle            = nullptr;
-    const ACCESS_MASK access = disposition == fileOpenIf
+    const ACCESS_MASK access = disposition == fileOpenIf || disposition == fileCreate
                                    ? FILE_GENERIC_READ | FILE_GENERIC_WRITE
                                    : FILE_GENERIC_READ;
     const auto result        = usvfs::hook_NtCreateFile(
@@ -273,6 +275,45 @@ TEST_F(NtCreateFileTest, DeletedMappingHidesPhysicalNamesake)
   ASSERT_TRUE(usvfs::hook_DeleteFileW(path.c_str()));
   ASSERT_TRUE(std::filesystem::exists(path));
   EXPECT_LT(open(LR"(\??\)" + path.native()), 0);
+}
+
+TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
+{
+  const auto path      = data / L"deleted.ini";
+  const auto target    = mod / L"deleted.ini";
+  const auto overwrite = temporary.root / L"Overwrite";
+  const auto ntPath    = LR"(\??\)" + path.native();
+  ASSERT_TRUE(std::filesystem::create_directory(overwrite));
+  ASSERT_TRUE((std::ofstream(path) << "physical").good());
+  ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+  ASSERT_TRUE(context->vfs().addDirectory(data.native(), overwrite.native() + L"\\",
+                                          usvfs::shared::VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
+  const auto publication = context->vfs().ensurePublished();
+  auto other             = usvfs::shared::VfsNamespace::openAttached(
+      defaultUsvfsParams()->instanceName, publication.generation);
+  ASSERT_TRUE(std::filesystem::remove(target));
+  ASSERT_TRUE(other.removeWithTombstone(path.native(), target.native()));
+
+  const DWORD attributes = usvfs::hook_GetFileAttributesW(path.c_str());
+  const DWORD error      = ::GetLastError();
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, attributes);
+  EXPECT_EQ(ERROR_FILE_NOT_FOUND, error);
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  const BOOL found =
+      usvfs::hook_GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info);
+  const DWORD extendedError = ::GetLastError();
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ERROR_FILE_NOT_FOUND, extendedError);
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, open(ntPath, fileOpen));
+
+  ASSERT_EQ(STATUS_SUCCESS, open(ntPath, fileCreate));
+  opened.reset();
+  EXPECT_TRUE(std::filesystem::is_regular_file(overwrite / L"deleted.ini"));
+  EXPECT_FALSE(std::filesystem::exists(target));
+  std::string original;
+  ASSERT_TRUE(std::ifstream(path) >> original);
+  EXPECT_EQ("physical", original);
 }
 
 TEST_F(NtCreateFileTest, OpenIfWritesToCreateTargetAndOpenExistingReadsItBack)
