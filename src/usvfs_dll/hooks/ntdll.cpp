@@ -188,8 +188,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFile(
     return queryNative(query);
   }
   return queryDirectory(query);
-  HOOK_END
-  return STATUS_UNEXPECTED_IO_ERROR;
+  HOOK_END_WITH_RESULT(STATUS_UNEXPECTED_IO_ERROR)
 }
 
 NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFileEx(
@@ -216,8 +215,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryDirectoryFileEx(
     return queryNative(query);
   }
   return queryDirectory(query);
-  HOOK_END
-  return STATUS_UNEXPECTED_IO_ERROR;
+  HOOK_END_WITH_RESULT(STATUS_UNEXPECTED_IO_ERROR)
 }
 
 // The name the system gives the file or directory at `path`, an NT path, when it

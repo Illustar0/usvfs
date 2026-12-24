@@ -466,7 +466,7 @@ BOOL WINAPI usvfs::hook_GetFileAttributesExW(LPCWSTR lpFileName,
 
 DWORD WINAPI usvfs::hook_GetFileAttributesA(LPCSTR lpFileName)
 {
-  BOOL res = FALSE;
+  DWORD res = INVALID_FILE_ATTRIBUTES;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
   if (!callContext.active() || !RerouteW::interestingPath(lpFileName)) {
@@ -489,7 +489,7 @@ DWORD WINAPI usvfs::hook_GetFileAttributesA(LPCSTR lpFileName)
 
 DWORD WINAPI usvfs::hook_GetFileAttributesW(LPCWSTR lpFileName)
 {
-  DWORD res = 0UL;
+  DWORD res = INVALID_FILE_ATTRIBUTES;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
   if (!callContext.active() || !RerouteW::interestingPath(lpFileName)) {

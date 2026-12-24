@@ -388,6 +388,18 @@ TEST_F(USVFSTest, FailedRerouteDoesNotReportSuccessOrOpenTheOriginalFile)
                                      options, nullptr, 0));
   if (file)
     usvfs::hook_NtClose(file);
+  ::SetLastError(ERROR_SUCCESS);
+  const auto result = usvfs::hook_GetFileAttributesW(path.c_str());
+  const auto error  = ::GetLastError();
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, result);
+  EXPECT_EQ(ERROR_UNHANDLED_EXCEPTION, error);
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  ::SetLastError(ERROR_SUCCESS);
+  const auto extended =
+      usvfs::hook_GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data);
+  const auto extendedError = ::GetLastError();
+  EXPECT_FALSE(extended);
+  EXPECT_EQ(ERROR_UNHANDLED_EXCEPTION, extendedError);
 }
 
 TEST_F(USVFSTest, GetFileAttributesHookReportsCorrectErrorOnMissingFile)

@@ -190,30 +190,39 @@ private:
 #define READ_CONTEXT() HookContext::readAccess(__MYFUNC__)
 #define WRITE_CONTEXT() HookContext::writeAccess(__MYFUNC__)
 
+// An exception before the system call must fail the hook. If bookkeeping
+// throws afterwards, keep the completed call's result and last error.
 #define HOOK_START_GROUP(group)                                                        \
-  try {                                                                                \
-    HookCallContext callContext(group);
+  {                                                                                    \
+    bool completedCall = false;                                                        \
+    try {                                                                              \
+      HookCallContext callContext(group);
 
 #define HOOK_START                                                                     \
-  try {                                                                                \
-    HookCallContext callContext;
+  {                                                                                    \
+    bool completedCall = false;                                                        \
+    try {                                                                              \
+      HookCallContext callContext;
 
-#define HOOK_END                                                                       \
+#define HOOK_CATCH(result, ...)                                                        \
   }                                                                                    \
   catch (const std::exception& e)                                                      \
   {                                                                                    \
-    spdlog::get("usvfs")->error("exception in {0}: {1}", __MYFUNC__, e.what());        \
+    const DWORD error = completedCall ? ::GetLastError() : ERROR_UNHANDLED_EXCEPTION;  \
+    spdlog::get("usvfs")->error(__VA_ARGS__);                                          \
     logExtInfo(e);                                                                     \
+    ::SetLastError(error);                                                             \
+    return result;                                                                     \
+  }                                                                                    \
   }
 
+#define HOOK_END_WITH_RESULT(result)                                                   \
+  HOOK_CATCH(result, "exception in {0}: {1}", __MYFUNC__, e.what())
+#define HOOK_END HOOK_END_WITH_RESULT(res)
 #define HOOK_ENDP(param)                                                               \
-  }                                                                                    \
-  catch (const std::exception& e)                                                      \
-  {                                                                                    \
-    spdlog::get("usvfs")->error("exception in {0} ({1}): {2}", __MYFUNC__, param,      \
-                                e.what());                                             \
-    logExtInfo(e);                                                                     \
-  }
+  HOOK_CATCH(res, "exception in {0} ({1}): {2}", __MYFUNC__, param, e.what())
 
 #define PRE_REALCALL callContext.restoreLastError();
-#define POST_REALCALL callContext.updateLastError();
+#define POST_REALCALL                                                                  \
+  callContext.updateLastError();                                                       \
+  completedCall = true;
