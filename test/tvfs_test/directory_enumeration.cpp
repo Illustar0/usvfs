@@ -1456,7 +1456,7 @@ protected:
 
   void expectEntry(std::wstring_view name, DWORD attributes, LONGLONG size)
   {
-    SCOPED_TRACE(name.data());
+    SCOPED_TRACE(testing::PrintToString(name));
     ASSERT_EQ(STATUS_SUCCESS, next());
     const auto* record = reinterpret_cast<const FILE_DIRECTORY_INFORMATION*>(buffer);
     EXPECT_EQ(name, std::wstring_view(record->FileName,
