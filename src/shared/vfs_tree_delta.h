@@ -94,8 +94,9 @@ public:
   ~MaterializedDelta();
   bool replay(const BaseSnapshotView* base = nullptr);
   uint64_t localSeq() const noexcept;
-  bool canUpsert(std::wstring_view path, VfsNodeFlags flags, bool overwrite,
-                 const BaseSnapshotView* base) const;
+  bool appendIfApplicable(const BaseSnapshotView* base, DeltaOp op,
+                          std::wstring_view path, std::wstring_view target,
+                          VfsNodeFlags flags = 0, bool overwrite = true);
 
   std::optional<DecodedChildEntry>
   findNode(std::wstring_view virtualPath, const BaseSnapshotView* base = nullptr) const;
@@ -110,6 +111,8 @@ public:
                                           const BaseSnapshotView* base = nullptr) const;
 
 private:
+  bool canUpsert(std::wstring_view path, bool directory, bool overwrite,
+                 const BaseSnapshotView* base) const;
   struct State;
   std::unique_ptr<State> m_state;
 };

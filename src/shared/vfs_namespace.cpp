@@ -332,12 +332,9 @@ bool VfsNamespace::upsertLocked(std::wstring_view path, std::wstring_view target
 {
   const bool directory = (flags & VFS_FLAG_DIRECTORY) != 0;
   if (m_frozen) {
-    if (!m_materialized->replay(base()) ||
-        !m_materialized->canUpsert(path, flags, overwrite, base())) {
-      return false;
-    }
-    if (!m_delta->append(directory ? DeltaOp::UpsertDirectory : DeltaOp::UpsertFile,
-                         path, target, flags, overwrite)) {
+    const auto op = directory ? DeltaOp::UpsertDirectory : DeltaOp::UpsertFile;
+    if (!m_materialized->appendIfApplicable(base(), op, path, target, flags,
+                                            overwrite)) {
       return false;
     }
   } else if (!(directory ? m_staging.addDirectory(path, target, flags, overwrite)
@@ -391,14 +388,8 @@ bool VfsNamespace::setInverseLocked(std::wstring_view source, std::wstring_view 
   if (!m_frozen) {
     return m_staging.setInverse(source, target, overwrite);
   }
-  if (!overwrite) {
-    const auto* delta = overlay();
-    if (delta ? delta->findInverse(source, base()).has_value()
-              : m_base && m_base->findInverse(source)) {
-      return false;
-    }
-  }
-  return m_delta->append(DeltaOp::UpsertInverse, source, target, 0, overwrite);
+  return m_materialized->appendIfApplicable(base(), DeltaOp::UpsertInverse, source,
+                                            target, 0, overwrite);
 }
 
 bool VfsNamespace::removeMapping(std::wstring_view path,
@@ -408,13 +399,8 @@ bool VfsNamespace::removeMapping(std::wstring_view path,
   if (!m_frozen) {
     return m_staging.removeNode(path, expectedTarget);
   }
-  const auto node = lookup(path);
-  if (!node ||
-      (!expectedTarget.empty() && !ntCiEquals(normalizeVfsPathKey(node->target),
-                                              normalizeVfsPathKey(expectedTarget)))) {
-    return false;
-  }
-  return m_delta->append(DeltaOp::RemoveMapping, path, expectedTarget);
+  return m_materialized->appendIfApplicable(base(), DeltaOp::RemoveMapping, path,
+                                            expectedTarget);
 }
 
 bool VfsNamespace::addTombstone(std::wstring_view path,

@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU General Public License
 // along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
+#include <algorithm>
+#include <array>
+#include <barrier>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <vfs_namespace.h>
 
@@ -37,6 +42,109 @@ protected:
     return VfsNamespace::openAttached(instance, host.ensurePublished().generation);
   }
 };
+
+class ConcurrentNamespaceTest : public VfsNamespaceTest
+{
+protected:
+  static constexpr size_t rounds = 32;
+  static constexpr std::array targets{L"first", L"second", L"third", L"fourth"};
+  using Results = std::array<bool, targets.size()>;
+
+  static std::wstring pathFor(size_t round)
+  {
+    return L"Data/file" + std::to_wstring(round);
+  }
+
+  auto race(auto mutate)
+  {
+    VfsNamespace writers[]{attach(), attach(), attach(), attach()};
+    std::barrier start(targets.size());
+    std::array<Results, rounds> results{};
+    std::array<std::jthread, targets.size()> threads;
+    for (size_t index = 0; index < threads.size(); ++index) {
+      threads[index] = std::jthread([&, index] {
+        for (size_t round = 0; round < rounds; ++round) {
+          const auto path = pathFor(round);
+          start.arrive_and_wait();
+          results[round][index] = mutate(writers[index], path, index);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    return results;
+  }
+};
+
+TEST_F(ConcurrentNamespaceTest, OnlyTheVisibleFileWriterSucceedsWithoutOverwrite)
+{
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t index) {
+    return writer.addFile(path, targets[index], 0, false);
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    const auto& successes = results[round];
+    EXPECT_EQ(1, std::ranges::count(successes, true));
+    const auto node = host.findNode(pathFor(round));
+    ASSERT_TRUE(node);
+    for (size_t index = 0; index < targets.size(); ++index) {
+      EXPECT_EQ(successes[index], node->target == targets[index]);
+    }
+  }
+}
+
+TEST_F(ConcurrentNamespaceTest, OnlyTheVisibleInverseWriterSucceedsWithoutOverwrite)
+{
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t index) {
+    return writer.setInverse(path, targets[index], false);
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    const auto& successes = results[round];
+    EXPECT_EQ(1, std::ranges::count(successes, true));
+    const auto inverse = host.findInverse(pathFor(round));
+    ASSERT_TRUE(inverse);
+    for (size_t index = 0; index < targets.size(); ++index) {
+      EXPECT_EQ(successes[index], *inverse == targets[index]);
+    }
+  }
+}
+
+TEST_F(ConcurrentNamespaceTest, OnlyOneWriterCanRemoveTheExpectedMapping)
+{
+  for (size_t round = 0; round < rounds; ++round) {
+    ASSERT_TRUE(host.addFile(pathFor(round), L"original"));
+  }
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t) {
+    return writer.removeMapping(path, L"original");
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    EXPECT_EQ(1, std::ranges::count(results[round], true));
+    EXPECT_FALSE(host.findNode(pathFor(round)));
+  }
+}
+
+TEST_F(ConcurrentNamespaceTest, ConditionalRemoversPreserveAConcurrentReplacement)
+{
+  for (size_t round = 0; round < rounds; ++round) {
+    ASSERT_TRUE(host.addFile(pathFor(round), L"original"));
+  }
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t index) {
+    return index == 0 ? writer.addFile(path, L"replacement")
+                      : writer.removeMapping(path, L"original");
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    const auto& successes = results[round];
+    EXPECT_TRUE(successes.front());
+    EXPECT_LE(std::count(successes.begin() + 1, successes.end(), true), 1);
+    const auto node = host.findNode(pathFor(round));
+    ASSERT_TRUE(node);
+    EXPECT_EQ(L"replacement", node->target);
+  }
+}
 
 enum class NamespaceMode
 {

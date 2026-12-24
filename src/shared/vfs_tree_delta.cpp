@@ -169,6 +169,9 @@ struct DeltaShm::State
   uint32_t generation = 0;
   uint32_t capacity   = 0;
 
+  bool append(DeltaOp op, std::wstring_view path, std::wstring_view target,
+              VfsNodeFlags flags, bool overwrite, auto canCommit);
+
   ~State()
   {
     if (mutex)
@@ -319,7 +322,16 @@ uint64_t DeltaShm::committedSeq() const noexcept
 bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view target,
                       VfsNodeFlags flags, bool overwrite)
 {
-  if (!m_state->mutex || path.size() > UINT16_MAX || target.size() > UINT16_MAX) {
+  return m_state->append(op, path, target, flags, overwrite, [] {
+    return true;
+  });
+}
+
+bool DeltaShm::State::append(DeltaOp op, std::wstring_view path,
+                             std::wstring_view target, VfsNodeFlags flags,
+                             bool overwrite, auto canCommit)
+{
+  if (!mutex || path.size() > UINT16_MAX || target.size() > UINT16_MAX) {
     return false;
   }
   const DeltaRecordHeader header{op,
@@ -331,28 +343,28 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
   if (!validRecord({header, path, target})) {
     return false;
   }
-  const WriterLock lock(m_state->mutex);
-  if (!lock.acquired())
+  const WriterLock lock(mutex);
+  if (!lock.acquired() || !canCommit())
     return false;
 
-  auto& published = m_state->header().committedState;
+  auto& published = this->header().committedState;
   auto position   = Position::unpack(published.load(std::memory_order_acquire));
-  if (!position.valid(m_state->capacity))
+  if (!position.valid(capacity))
     return false;
   const auto size      = static_cast<uint32_t>(recordSize(header));
   const auto remaining = windowBytes - position.end % windowBytes;
   const auto skip      = size > remaining ? remaining : 0;
-  if (skip + size > m_state->capacity - position.end)
+  if (skip + size > capacity - position.end)
     return false;
   if (skip >= sizeof(Padding)) {
-    auto* padding = m_state->at(m_state->writer, position.end, true);
+    auto* padding = at(writer, position.end, true);
     if (!padding)
       return false;
     const Padding marker{Padding::tag, skip};
     std::memcpy(padding, &marker, sizeof(marker));
   }
   position.end += skip;
-  auto* output = m_state->at(m_state->writer, position.end, true);
+  auto* output = at(writer, position.end, true);
   if (!output)
     return false;
   std::memcpy(output, &header, sizeof(header));
@@ -670,7 +682,33 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
   return cursor.end == limit.end;
 }
 
-bool MaterializedDelta::canUpsert(std::wstring_view path, VfsNodeFlags flags,
+bool MaterializedDelta::appendIfApplicable(const BaseSnapshotView* base, DeltaOp op,
+                                           std::wstring_view path,
+                                           std::wstring_view target, VfsNodeFlags flags,
+                                           bool overwrite)
+{
+  return m_state->log->append(op, path, target, flags, overwrite, [&] {
+    if (!replay(base)) {
+      return false;
+    }
+    switch (op) {
+    case DeltaOp::UpsertFile:
+    case DeltaOp::UpsertDirectory:
+      return canUpsert(path, op == DeltaOp::UpsertDirectory, overwrite, base);
+    case DeltaOp::UpsertInverse:
+      return overwrite || !findInverse(path, base);
+    case DeltaOp::RemoveMapping: {
+      const auto node = findNode(path, base);
+      return node && (target.empty() || ntCiEquals(normalizeVfsPathKey(node->target),
+                                                   normalizeVfsPathKey(target)));
+    }
+    default:
+      return false;
+    }
+  });
+}
+
+bool MaterializedDelta::canUpsert(std::wstring_view path, bool directory,
                                   bool overwrite, const BaseSnapshotView* base) const
 {
   std::shared_lock lock(m_state->mutex);
@@ -684,7 +722,7 @@ bool MaterializedDelta::canUpsert(std::wstring_view path, VfsNodeFlags flags,
     }
     name = parts.next();
     if (name.empty()) {
-      return canReplace(*child, flags & VFS_FLAG_DIRECTORY, overwrite, base);
+      return canReplace(*child, directory, overwrite, base);
     }
     if (!(child->flags & VFS_FLAG_DIRECTORY)) {
       return false;
