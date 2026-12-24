@@ -1,6 +1,8 @@
 #include "ntdll.h"
 
 #include <boost/filesystem.hpp>
+#include <optional>
+#include <utility>
 
 #include <loghelpers.h>
 #include <stringcast.h>
@@ -527,7 +529,8 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
 NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
                                POBJECT_ATTRIBUTES ObjectAttributes,
                                PIO_STATUS_BLOCK IoStatusBlock, ULONG ShareAccess,
-                               ULONG OpenOptions)
+                               ULONG OpenOptions,
+                               std::optional<UnicodeString>& trackedPath)
 {
   using namespace usvfs;
 
@@ -540,6 +543,9 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   }
 
   UnicodeString fullName = CreateUnicodeString(ObjectAttributes);
+  ON_BLOCK_EXIT([&] {
+    trackedPath = std::move(fullName);
+  });
   if (fullName.size() == 0 || isDeviceFile(static_cast<LPCWSTR>(fullName))) {
     return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                         ShareAccess, OpenOptions);
@@ -582,6 +588,20 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   return res;
 }
 
+static void trackOpenedDiskHandle(NTSTATUS result, PHANDLE fileHandle,
+                                  POBJECT_ATTRIBUTES attributes,
+                                  std::optional<UnicodeString>& trackedPath)
+{
+  if (result < 0 || !attributes || !fileHandle ||
+      GetFileType(*fileHandle) != FILE_TYPE_DISK) {
+    return;
+  }
+  // Inactive hooks bypass resolution. Otherwise the root handle may already
+  // have closed, so keep the virtual name resolved before the native open.
+  ntdllHandleTracker.insert(*fileHandle, trackedPath ? std::move(*trackedPath)
+                                                     : CreateUnicodeString(attributes));
+}
+
 NTSTATUS WINAPI usvfs::hook_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
                                        POBJECT_ATTRIBUTES ObjectAttributes,
                                        PIO_STATUS_BLOCK IoStatusBlock,
@@ -593,15 +613,15 @@ NTSTATUS WINAPI usvfs::hook_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAc
     return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                         ShareAccess, OpenOptions);
   }
-  NTSTATUS res = ntdll_mess_NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes,
-                                       IoStatusBlock, ShareAccess, OpenOptions);
+  std::optional<UnicodeString> trackedPath;
+  NTSTATUS res =
+      ntdll_mess_NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                            ShareAccess, OpenOptions, trackedPath);
   if (res >= 0 && FileHandle) {
     eraseDirectoryScan(*FileHandle);
     destroyErasedDirectoryScans();
   }
-  if (res >= 0 && ObjectAttributes && FileHandle &&
-      GetFileType(*FileHandle) == FILE_TYPE_DISK)
-    ntdllHandleTracker.insert(*FileHandle, CreateUnicodeString(ObjectAttributes));
+  trackOpenedDiskHandle(res, FileHandle, ObjectAttributes, trackedPath);
   return res;
 }
 
@@ -610,7 +630,8 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
                                  PIO_STATUS_BLOCK IoStatusBlock,
                                  PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
                                  ULONG ShareAccess, ULONG CreateDisposition,
-                                 ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength)
+                                 ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength,
+                                 std::optional<UnicodeString>& trackedPath)
 {
   using namespace usvfs;
 
@@ -624,7 +645,10 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   }
 
   UnicodeString inPath = CreateUnicodeString(ObjectAttributes);
-  LPCWSTR inPathW      = static_cast<LPCWSTR>(inPath);
+  ON_BLOCK_EXIT([&] {
+    trackedPath = std::move(inPath);
+  });
+  LPCWSTR inPathW = static_cast<LPCWSTR>(inPath);
 
   if (inPath.size() == 0) {
     if (const auto logger = spdlog::get("hooks")) {
@@ -760,17 +784,16 @@ NTSTATUS WINAPI usvfs::hook_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK Desired
 {
   PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
 
+  std::optional<UnicodeString> trackedPath;
   NTSTATUS res = ntdll_mess_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes,
                                          IoStatusBlock, AllocationSize, FileAttributes,
                                          ShareAccess, CreateDisposition, CreateOptions,
-                                         EaBuffer, EaLength);
+                                         EaBuffer, EaLength, trackedPath);
   if (res >= 0 && FileHandle) {
     eraseDirectoryScan(*FileHandle);
     destroyErasedDirectoryScans();
   }
-  if (res >= 0 && ObjectAttributes && FileHandle &&
-      GetFileType(*FileHandle) == FILE_TYPE_DISK)
-    ntdllHandleTracker.insert(*FileHandle, CreateUnicodeString(ObjectAttributes));
+  trackOpenedDiskHandle(res, FileHandle, ObjectAttributes, trackedPath);
   return res;
 }
 

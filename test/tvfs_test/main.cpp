@@ -33,6 +33,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <exceptionex.h>
 #include <hooklib.h>
@@ -1191,6 +1192,92 @@ TEST_F(USVFSLongPathTest, GetFileAttributesExHookFollowsLongReroute)
       << "last error=" << ::GetLastError();
   EXPECT_EQ(::GetFileAttributesW(extendedLengthPath(longFile()).c_str()),
             data.dwFileAttributes);
+}
+
+namespace
+{
+using TrackedHandle = std::unique_ptr<void, decltype(&usvfs::hook_NtClose)>;
+
+enum class NtOpenApi
+{
+  NtOpenFile,
+  NtCreateFile
+};
+
+TrackedHandle openTrackedPath(NtOpenApi api, HANDLE root, const std::wstring& path,
+                              ULONG type)
+{
+  usvfs::UnicodeString name(path);
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), root,
+                               static_cast<PUNICODE_STRING>(name),
+                               OBJ_CASE_INSENSITIVE};
+  constexpr ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const ULONG options   = type | FILE_SYNCHRONOUS_IO_NONALERT;
+  constexpr ULONG openDisposition = 1;
+  IO_STATUS_BLOCK status{};
+  HANDLE file = nullptr;
+  const auto result =
+      api == NtOpenApi::NtOpenFile
+          ? usvfs::hook_NtOpenFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                                   share, options)
+          : usvfs::hook_NtCreateFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                                     nullptr, FILE_ATTRIBUTE_NORMAL, share,
+                                     openDisposition, options, nullptr, 0);
+  EXPECT_EQ(STATUS_SUCCESS, result) << path;
+  return TrackedHandle(result >= 0 ? file : nullptr, usvfs::hook_NtClose);
+}
+
+// Close the parent after the native open but before the child is registered.
+thread_local TrackedHandle* parentToClose = nullptr;
+
+DWORD WINAPI closeParentDuringFileTypeQuery(HANDLE file)
+{
+  const auto type = ScopedProbe<closeParentDuringFileTypeQuery>::original(file);
+  if (type == FILE_TYPE_DISK && parentToClose) {
+    std::exchange(parentToClose, nullptr)->reset();
+  }
+  return type;
+}
+}  // namespace
+
+TEST_F(USVFSLongPathTest, TracksVirtualNamesThroughChainedRelativeOpens)
+{
+  const auto directory = dataDir() + L"\\Virtual";
+  const auto file      = directory + L"\\Plugin.ini";
+  ASSERT_TRUE(vfs().addDirectory(directory, m_root));
+  ASSERT_TRUE(vfs().addFile(file, longFile()));
+
+  const ScopedProbe<closeParentDuringFileTypeQuery> probe(::GetFileType, "GetFileType");
+  for (const auto api : {NtOpenApi::NtOpenFile, NtOpenApi::NtCreateFile}) {
+    SCOPED_TRACE(api == NtOpenApi::NtOpenFile ? "NtOpenFile" : "NtCreateFile");
+    const auto root =
+        openTrackedPath(api, nullptr, L"\\??\\" + m_root, FILE_DIRECTORY_FILE);
+    ASSERT_TRUE(root);
+    auto data = openTrackedPath(api, root.get(), L"data", FILE_DIRECTORY_FILE);
+    ASSERT_TRUE(data);
+    const auto dataName = objectNameOf(data.get(), ::NtQueryObject);
+    EXPECT_EQ(dataName, objectNameOf(data.get(), usvfs::hook_NtQueryObject));
+    const auto absolute =
+        openTrackedPath(api, nullptr, L"\\??\\" + file, FILE_NON_DIRECTORY_FILE);
+    ASSERT_TRUE(absolute);
+    const auto expected = dataName + L"\\Virtual\\Plugin.ini";
+    EXPECT_EQ(expected, objectNameOf(absolute.get(), usvfs::hook_NtQueryObject));
+
+    parentToClose = &data;
+    ON_BLOCK_EXIT([] {
+      parentToClose = nullptr;
+    });
+    const auto parent =
+        openTrackedPath(api, data.get(), L"Virtual", FILE_DIRECTORY_FILE);
+    ASSERT_TRUE(parent);
+    ASSERT_FALSE(data);
+    EXPECT_EQ(dataName + L"\\Virtual",
+              objectNameOf(parent.get(), usvfs::hook_NtQueryObject));
+    const auto relative = openTrackedPath(NtOpenApi::NtCreateFile, parent.get(),
+                                          L"Plugin.ini", FILE_NON_DIRECTORY_FILE);
+    ASSERT_TRUE(relative);
+    EXPECT_EQ(expected, objectNameOf(relative.get(), usvfs::hook_NtQueryObject));
+  }
 }
 
 TEST_F(USVFSLongPathTest, NtHooksPreserveRootRelativeObjectAttributes)
