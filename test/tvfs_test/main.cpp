@@ -283,6 +283,16 @@ TEST_F(USVFSTestWithReroute, NtCreateFilePreservesLastErrorOnDiskOpen)
       });
 }
 
+TEST_F(USVFSTestWithReroute, NtOpenFileRedirectsAbsolutePathWithoutRoot)
+{
+  ASSERT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(VIRTUAL_FILEW));
+  const HANDLE file =
+      hooked_NtOpenFile(LR"(C:\np.exe)", FILE_GENERIC_READ, FILE_SHARE_READ,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_NE(INVALID_HANDLE_VALUE, file);
+  EXPECT_EQ(STATUS_SUCCESS, usvfs::hook_NtClose(file));
+}
+
 TEST_F(USVFSTest, GetFileAttributesHookReportsCorrectErrorOnMissingFile)
 {
   ASSERT_NO_THROW({

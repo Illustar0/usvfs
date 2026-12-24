@@ -50,7 +50,9 @@ HandleTracker& ntdllHandleTracker = *new HandleTracker;
 
 UnicodeString CreateUnicodeString(const OBJECT_ATTRIBUTES* objectAttributes)
 {
-  UnicodeString result = ntdllHandleTracker.lookup(objectAttributes->RootDirectory);
+  const HANDLE root = objectAttributes->RootDirectory;
+  UnicodeString result =
+      root != nullptr ? ntdllHandleTracker.lookup(root) : UnicodeString();
   if (objectAttributes->ObjectName != nullptr) {
     result.appendPath(objectAttributes->ObjectName);
   }
@@ -541,27 +543,21 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   NTSTATUS res = STATUS_NO_SUCH_FILE;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
-  // Why is the usual if (!callContext.active()... check missing?
-
-  UnicodeString fullName = CreateUnicodeString(ObjectAttributes);
-
-  if (isDeviceFile(static_cast<LPCWSTR>(fullName))) {
+  if (!callContext.active() || ObjectAttributes == nullptr) {
     return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                         ShareAccess, OpenOptions);
   }
 
-  UnicodeString Path = ntdllHandleTracker.lookup(ObjectAttributes->RootDirectory);
+  UnicodeString fullName = CreateUnicodeString(ObjectAttributes);
+  if (fullName.size() == 0 || isDeviceFile(static_cast<LPCWSTR>(fullName))) {
+    return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                        ShareAccess, OpenOptions);
+  }
 
-  std::wstring checkpath =
-      ush::string_cast<std::wstring>(static_cast<LPCWSTR>(Path), ush::CodePage::UTF8);
-
-  if ((fullName.size() == 0) ||
-      (GetFileSize(ObjectAttributes->RootDirectory, nullptr) != INVALID_FILE_SIZE)) {
-    //	//relative paths that we don't have permission over will fail here due that we
-    // can't get the filesize of the root directory
-    //	//We should try again to see if it is a directory using another method
-    if ((fullName.size() == 0) ||
-        (GetFileAttributesW((LPCWSTR)checkpath.c_str()) == INVALID_FILE_ATTRIBUTES)) {
+  const HANDLE root = ObjectAttributes->RootDirectory;
+  if (root != nullptr && GetFileSize(root, nullptr) != INVALID_FILE_SIZE) {
+    const UnicodeString rootPath = ntdllHandleTracker.lookup(root);
+    if (GetFileAttributesW(static_cast<LPCWSTR>(rootPath)) == INVALID_FILE_ATTRIBUTES) {
       return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                           ShareAccess, OpenOptions);
     }
