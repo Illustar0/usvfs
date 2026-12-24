@@ -94,6 +94,8 @@ public:
   ~MaterializedDelta();
   bool replay(const BaseSnapshotView* base = nullptr);
   uint64_t localSeq() const noexcept;
+  bool canUpsert(std::wstring_view path, VfsNodeFlags flags, bool overwrite,
+                 const BaseSnapshotView* base) const;
 
   std::optional<DecodedChildEntry>
   findNode(std::wstring_view virtualPath, const BaseSnapshotView* base = nullptr) const;

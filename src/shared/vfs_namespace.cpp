@@ -332,7 +332,8 @@ bool VfsNamespace::upsertLocked(std::wstring_view path, std::wstring_view target
 {
   const bool directory = (flags & VFS_FLAG_DIRECTORY) != 0;
   if (m_frozen) {
-    if (!overwrite && lookup(path)) {
+    if (!m_materialized->replay(base()) ||
+        !m_materialized->canUpsert(path, flags, overwrite, base())) {
       return false;
     }
     if (!m_delta->append(directory ? DeltaOp::UpsertDirectory : DeltaOp::UpsertFile,

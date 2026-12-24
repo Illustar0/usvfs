@@ -472,6 +472,34 @@ namespace
     return mergeNode(overlay, base, baseChild(base, parent.baseId, name));
   }
 
+  bool hasChildren(const EffectiveNode& node, const BaseSnapshotView* base)
+  {
+    if (node.overlay &&
+        std::ranges::any_of(node.overlay->children, [](const auto& entry) {
+          return !entry.second->removed;
+        })) {
+      return true;
+    }
+    const auto dir = node.baseId ? base->nodeAt(node.baseId) : std::nullopt;
+    if (!dir) {
+      return false;
+    }
+    for (uint32_t index = 0; index < dir->childCount; ++index) {
+      const auto child = base->nodeAt(base->childNodeIdAt(*dir, index));
+      if (child && (!node.overlay || !node.overlay->child(child->name))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool canReplace(const EffectiveNode& node, bool directory, bool overwrite,
+                  const BaseSnapshotView* base)
+  {
+    return overwrite && (directory || !(node.flags & VFS_FLAG_DIRECTORY) ||
+                         !hasChildren(node, base));
+  }
+
   using PathTable = std::unordered_map<std::wstring, std::wstring, NtCiHash, NtCiEqual>;
 }  // namespace
 
@@ -575,14 +603,14 @@ struct MaterializedDelta::State
       return;
     }
 
-    if (existing && !record.header.overwrite) {
+    const bool directory = op == DeltaOp::UpsertDirectory;
+    if (existing && !canReplace(*existing, directory, record.header.overwrite, base)) {
       return;
     }
     auto* node = ensurePath(key, base);
     if (!node) {
       return;
     }
-    const bool directory = op == DeltaOp::UpsertDirectory;
     if (directory && existing && (existing->flags & VFS_FLAG_DIRECTORY)) {
       node->name = existing->name;
     } else {
@@ -640,6 +668,30 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
     state.position.store(cursor.packed(), std::memory_order_release);
   }
   return cursor.end == limit.end;
+}
+
+bool MaterializedDelta::canUpsert(std::wstring_view path, VfsNodeFlags flags,
+                                  bool overwrite, const BaseSnapshotView* base) const
+{
+  std::shared_lock lock(m_state->mutex);
+  auto parent = m_state->start(base);
+  VfsPathComponents parts(path);
+  auto name = parts.next();
+  while (!name.empty()) {
+    const auto child = descend(parent, name, base);
+    if (!child) {
+      return true;
+    }
+    name = parts.next();
+    if (name.empty()) {
+      return canReplace(*child, flags & VFS_FLAG_DIRECTORY, overwrite, base);
+    }
+    if (!(child->flags & VFS_FLAG_DIRECTORY)) {
+      return false;
+    }
+    parent = *child;
+  }
+  return false;
 }
 
 std::optional<DecodedChildEntry>

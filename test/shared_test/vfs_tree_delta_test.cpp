@@ -293,6 +293,17 @@ protected:
   std::unique_ptr<MaterializedDelta> overlay;
 };
 
+TEST_F(MaterializedDeltaTest, ReplayingFileOverNonemptyDirectoryPreservesItsChildren)
+{
+  ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"C:/Data/SKSE", L"replacement"));
+  ASSERT_TRUE(overlay->replay(base));
+  const auto children = overlay->listDirectoryChildren(L"C:/Data/SKSE", base);
+  ASSERT_TRUE(children);
+  EXPECT_EQ(2u, children->size());
+  EXPECT_TRUE(overlay->findNode(L"C:/Data/SKSE/Old.ini", base));
+  EXPECT_TRUE(overlay->findNode(L"C:/Data/SKSE/Z.ini", base));
+}
+
 TEST_F(MaterializedDeltaTest, ImplicitParentsKeepBaseTargetsFlagsAndCasing)
 {
   ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"c:/DATA/skse/new.log", L"D:/new.log"));

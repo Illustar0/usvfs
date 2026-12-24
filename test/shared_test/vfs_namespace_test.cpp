@@ -38,6 +38,85 @@ protected:
   }
 };
 
+enum class NamespaceMode
+{
+  Staging,
+  PublishedHost,
+  Attached
+};
+
+class NamespaceStructureTest : public VfsNamespaceTest,
+                               public testing::WithParamInterface<NamespaceMode>
+{
+protected:
+  void checkNamespace(auto scenario)
+  {
+    if (GetParam() == NamespaceMode::Attached) {
+      auto attached = attach();
+      ASSERT_NO_FATAL_FAILURE(scenario(attached));
+      return;
+    }
+    if (GetParam() == NamespaceMode::PublishedHost) {
+      host.ensurePublished();
+    }
+    ASSERT_NO_FATAL_FAILURE(scenario(host));
+  }
+};
+
+TEST_P(NamespaceStructureTest, FileCannotReplaceDirectoryUntilLastChildIsRemoved)
+{
+  ASSERT_TRUE(host.addDirectory(L"Data", L"original"));
+  ASSERT_TRUE(host.addFile(L"Data/base", L"first"));
+  ASSERT_NO_FATAL_FAILURE(checkNamespace([](VfsNamespace& tree) {
+    EXPECT_FALSE(tree.addFile(L"DATA", L"replacement"));
+    const auto directory = tree.findNode(L"Data");
+    ASSERT_TRUE(directory);
+    EXPECT_EQ(L"original", directory->target);
+    const auto child = tree.findNode(L"Data/base");
+    ASSERT_TRUE(child);
+    EXPECT_EQ(L"first", child->target);
+
+    ASSERT_TRUE(tree.addFile(L"Data/added", L"second"));
+    ASSERT_TRUE(tree.removeMapping(L"Data/base"));
+    EXPECT_FALSE(tree.addFile(L"Data", L"replacement"));
+    EXPECT_TRUE(tree.findNode(L"Data/added"));
+    ASSERT_TRUE(tree.removeMapping(L"Data/added"));
+    EXPECT_TRUE(tree.addFile(L"Data", L"replacement"));
+    const auto file = tree.findNode(L"Data");
+    ASSERT_TRUE(file);
+    EXPECT_EQ(L"replacement", file->target);
+    EXPECT_FALSE(tree.listDirectoryChildren(L"Data"));
+  }));
+}
+
+TEST_P(NamespaceStructureTest, FilesBlockDescendantsButAllowReplacement)
+{
+  ASSERT_TRUE(host.addFile(L"Data/file", L"original"));
+  ASSERT_NO_FATAL_FAILURE(checkNamespace([](VfsNamespace& tree) {
+    EXPECT_FALSE(tree.addFile(L"data/FILE/sub/child", L"blocked"));
+    EXPECT_FALSE(tree.addDirectory(L"Data/file/sub", L"blocked"));
+    EXPECT_FALSE(tree.findNode(L"Data/file/sub"));
+    EXPECT_FALSE(tree.addFile(L"Data/file", L"blocked", 0, false));
+    const auto original = tree.findNode(L"Data/file");
+    ASSERT_TRUE(original);
+    EXPECT_EQ(L"original", original->target);
+
+    EXPECT_TRUE(tree.addFile(L"Data/file", L"replacement"));
+    const auto replaced = tree.findNode(L"Data/file");
+    ASSERT_TRUE(replaced);
+    EXPECT_EQ(L"replacement", replaced->target);
+    EXPECT_FALSE(tree.addFile(L"Data/file/child", L"blocked"));
+    ASSERT_TRUE(tree.addDirectory(L"Data/file", L"directory"));
+    EXPECT_TRUE(tree.addFile(L"Data/file/child", L"allowed"));
+    EXPECT_TRUE(tree.findNode(L"Data/file/child"));
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(WriteModes, NamespaceStructureTest,
+                         testing::Values(NamespaceMode::Staging,
+                                         NamespaceMode::PublishedHost,
+                                         NamespaceMode::Attached));
+
 TEST_F(VfsNamespaceTest, EarlyAttachmentCannotSeeStagedFiles)
 {
   auto early = VfsNamespace::openAttached(instance, 0);
