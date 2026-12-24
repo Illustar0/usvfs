@@ -11,9 +11,12 @@ namespace usvfs::shared
 
 struct alignas(64) DeltaLogHeader
 {
-  uint32_t magic   = 0x31445655;
-  uint32_t version = 1;
-  uint64_t capacityBytes;
+  static constexpr uint32_t windowBytes = 1024 * 1024;
+  static constexpr uint32_t maxCapacity = 512 * windowBytes;
+
+  uint32_t magic      = 0x31445655;
+  uint32_t windowSize = windowBytes;
+  uint32_t capacityBytes;
   uint32_t baseGeneration;
   std::atomic<uint32_t> nextChunkId{0};
   std::atomic<uint64_t> committedBytes{0};
@@ -53,10 +56,11 @@ static_assert(sizeof(DeltaRecordHeader) == 8 && alignof(DeltaRecordHeader) == 4)
 class DeltaShm
 {
 public:
-  // Capacity includes the header. Named chunks are prefix_0, prefix_1, ... .
-  // Keep a mapping of each published chunk alive until all consumers are done.
-  static std::optional<DeltaShm> create(const wchar_t* prefix, uint32_t baseGeneration,
-                                        uint64_t capacityBytes = 8 * 1024 * 1024);
+  // One section per generation. Capacity includes the header and is reserved
+  // up front, while writers commit one complete window at a time.
+  static std::optional<DeltaShm>
+  create(const wchar_t* prefix, uint32_t baseGeneration,
+         uint64_t capacityBytes = DeltaLogHeader::maxCapacity);
   static std::optional<DeltaShm> openReadOnly(const wchar_t* prefix,
                                               uint32_t expectedGeneration = 0);
   static std::optional<DeltaShm> openReadWrite(const wchar_t* prefix,

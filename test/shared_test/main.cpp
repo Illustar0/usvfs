@@ -1,6 +1,8 @@
+#include <cwchar>
 #include <dos_path.h>
 #include <gtest/gtest.h>
 #include <spdlog/sinks/stdout_sinks.h>
+#include <vfs_tree_delta.h>
 #include <wildcard.h>
 #include <windows_sane.h>
 
@@ -296,8 +298,23 @@ TEST(DosPathTest, ConvertsFullPathToWin32Path)
   EXPECT_EQ(LR"(\\.\pipe\name)", toWin32Path(LR"(\\.\pipe\name)"));
 }
 
-int main(int argc, char** argv)
+int wmain(int argc, wchar_t** argv)
 {
+  if (argc > 1 && std::wstring_view(argv[1]) == L"--append-delta") {
+    if (argc != 6) {
+      return 2;
+    }
+    const std::wstring_view value(argv[3]);
+    if (value.empty() || value.find_first_not_of(L"0123456789") != value.npos) {
+      return 2;
+    }
+    const auto generation = std::wcstoull(argv[3], nullptr, 10);
+    if (generation > UINT32_MAX) {
+      return 2;
+    }
+    auto writer = DeltaShm::openReadWrite(argv[2], static_cast<uint32_t>(generation));
+    return writer && writer->append(DeltaOp::UpsertFile, argv[4], argv[5]) ? 0 : 1;
+  }
   auto logger = spdlog::stdout_logger_mt("usvfs");
   logger->set_level(spdlog::level::warn);
   testing::InitGoogleTest(&argc, argv);

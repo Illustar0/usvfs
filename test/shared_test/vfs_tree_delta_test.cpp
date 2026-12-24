@@ -21,12 +21,85 @@ std::wstring deltaName()
          std::to_wstring(++sequence);
 }
 
+constexpr uint32_t windowBytes = DeltaLogHeader::windowBytes;
+
+void fillFirstWindow(DeltaShm& log, uint32_t remaining)
+{
+  constexpr uint32_t recordBytes = windowBytes / 8;
+  for (unsigned index = 0; index < 8; ++index) {
+    const auto bytes = recordBytes - (index ? 0 : sizeof(DeltaLogHeader) + remaining);
+    const std::wstring target((bytes - sizeof(DeltaRecordHeader)) / sizeof(wchar_t) - 1,
+                              L'x');
+    ASSERT_TRUE(log.append(DeltaOp::UpsertFile, L"A", target));
+  }
+}
+
+TEST(DeltaShmTest, ShortLivedWriterLeavesNewWindowAvailableToOldAndNewReaders)
+{
+  const auto prefix = deltaName();
+  auto host         = DeltaShm::create(prefix.c_str(), 1);
+  ASSERT_TRUE(host);
+  ASSERT_NO_FATAL_FAILURE(fillFirstWindow(*host, 8));
+  auto reader = DeltaShm::openReadOnly(prefix.c_str(), 1);
+  ASSERT_TRUE(reader);
+  MaterializedDelta early(*reader);
+  ASSERT_TRUE(early.replay());
+  host.reset();
+
+  std::wstring executable(32768, L'\0');
+  const auto length = ::GetModuleFileNameW(nullptr, executable.data(),
+                                           static_cast<DWORD>(executable.size()));
+  ASSERT_GT(length, 0u);
+  ASSERT_LT(length, executable.size());
+  executable.resize(length);
+  auto commandLine =
+      L"\"" + executable + L"\" --append-delta \"" + prefix + L"\" 1 \"B\" \"child\"";
+  STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+  PROCESS_INFORMATION process{};
+  ASSERT_TRUE(::CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr,
+                               FALSE, 0, nullptr, nullptr, &startup, &process));
+  ::CloseHandle(process.hThread);
+  const auto wait   = ::WaitForSingleObject(process.hProcess, 10000);
+  DWORD result      = 1;
+  const auto exited = ::GetExitCodeProcess(process.hProcess, &result);
+  ::CloseHandle(process.hProcess);
+  ASSERT_EQ(WAIT_OBJECT_0, wait);
+  ASSERT_TRUE(exited);
+  ASSERT_EQ(0u, result);
+
+  auto late = DeltaShm::openReadWrite(prefix.c_str(), 1);
+  ASSERT_TRUE(late);
+  ASSERT_TRUE(late->append(DeltaOp::UpsertFile, L"C", L"last"));
+  MaterializedDelta fresh(*late);
+  for (auto* cursor : {&early, &fresh}) {
+    ASSERT_TRUE(cursor->replay());
+    EXPECT_EQ(10u, cursor->localSeq());
+    ASSERT_TRUE(cursor->findNode(L"B"));
+    EXPECT_EQ(L"child", cursor->findNode(L"B")->target);
+    EXPECT_TRUE(cursor->findNode(L"C"));
+  }
+}
+
+TEST(DeltaShmTest, FullSectionKeepsItsPublishedPrefix)
+{
+  auto log = DeltaShm::create(nullptr, 1, windowBytes);
+  ASSERT_TRUE(log);
+  ASSERT_NO_FATAL_FAILURE(fillFirstWindow(*log, 8));
+  EXPECT_FALSE(log->append(DeltaOp::UpsertFile, L"B", L"overflow"));
+  ASSERT_TRUE(log->append(DeltaOp::ClearAll));
+  EXPECT_FALSE(log->append(DeltaOp::ClearAll));
+  MaterializedDelta view(*log);
+  ASSERT_TRUE(view.replay());
+  EXPECT_EQ(9u, view.localSeq());
+  EXPECT_FALSE(view.findNode(L"A"));
+}
+
 TEST(DeltaShmTest, IndependentCursorsReplayOnlyNewCommits)
 {
   const auto prefix = deltaName();
-  auto writer       = DeltaShm::create(prefix.c_str(), 7, 512);
+  auto writer       = DeltaShm::create(prefix.c_str(), 7, 4 * windowBytes);
   ASSERT_TRUE(writer);
-  EXPECT_FALSE(DeltaShm::create(prefix.c_str(), 7, 512));
+  EXPECT_FALSE(DeltaShm::create(prefix.c_str(), 7, 4 * windowBytes));
   EXPECT_FALSE(DeltaShm::openReadOnly(prefix.c_str(), 8));
   auto reader = DeltaShm::openReadOnly(prefix.c_str(), 7);
   auto other  = DeltaShm::openReadWrite(prefix.c_str());
@@ -57,13 +130,14 @@ TEST(DeltaShmTest, IndependentCursorsReplayOnlyNewCommits)
   }
 }
 
-TEST(DeltaShmTest, ReplayDoesNotWaitForTheWriterMutexEvenWhenOpeningChunks)
+TEST(DeltaShmTest, ReplayDoesNotWaitForTheWriterMutexEvenWhenOpeningWindows)
 {
   const auto prefix = deltaName();
-  auto writer       = DeltaShm::create(prefix.c_str(), 5, 128);
+  auto writer       = DeltaShm::create(prefix.c_str(), 5, 4 * windowBytes);
   auto reader       = DeltaShm::openReadOnly(prefix.c_str(), 5);
   ASSERT_TRUE(writer);
   ASSERT_TRUE(reader);
+  ASSERT_NO_FATAL_FAILURE(fillFirstWindow(*writer, 4));
   ASSERT_TRUE(writer->append(DeltaOp::UpsertFile, L"file", std::wstring(80, L'x')));
   MaterializedDelta overlay(*reader);
   const auto mutex =
@@ -90,8 +164,8 @@ TEST(DeltaShmTest, ReplayDoesNotWaitForTheWriterMutexEvenWhenOpeningChunks)
 TEST(DeltaShmTest, IncrementalReplayNeverRevisitsTheConsumedPrefix)
 {
   const auto prefix = deltaName();
-  auto log          = DeltaShm::create(prefix.c_str(), 1, 512);
-  auto section      = Win32SharedMapping::openReadWrite((prefix + L"_0").c_str());
+  auto log          = DeltaShm::create(prefix.c_str(), 1, 4 * windowBytes);
+  auto section      = Win32SharedMapping::openReadWrite(prefix.c_str());
   ASSERT_TRUE(log);
   ASSERT_TRUE(section);
   ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"first", L"old"));
@@ -122,7 +196,7 @@ protected:
     snapshot = BaseSnapshot::compile(tree, nullptr, 9);
     ASSERT_TRUE(snapshot);
     base = &snapshot->view();
-    log  = DeltaShm::create(nullptr, 9, 512);
+    log  = DeltaShm::create(nullptr, 9, 4 * windowBytes);
     ASSERT_TRUE(log);
     overlay = std::make_unique<MaterializedDelta>(*log);
   }
@@ -267,10 +341,10 @@ TEST_F(MaterializedDeltaTest, ClearAllHidesBaseAndResetsBothTables)
   EXPECT_FALSE(overlay->findNode(L"C:/Data/SKSE", base));
 }
 
-TEST(DeltaShmTest, RejectsInvalidRecordsAndGrowsForOneLargeRecord)
+TEST(DeltaShmTest, RejectsInvalidRecordsAndAcceptsMaximumLengthStrings)
 {
   EXPECT_FALSE(DeltaShm::create(nullptr, 1, sizeof(DeltaLogHeader)));
-  auto log = DeltaShm::create(nullptr, 1, 256);
+  auto log = DeltaShm::create(nullptr, 1, 4 * windowBytes);
   ASSERT_TRUE(log);
   EXPECT_FALSE(log->append(DeltaOp::UpsertFile, L".", L"ignored"));
   EXPECT_FALSE(log->append(DeltaOp::ClearAll, L"bad"));
@@ -287,14 +361,18 @@ TEST(DeltaShmTest, RejectsInvalidRecordsAndGrowsForOneLargeRecord)
   ASSERT_TRUE(node);
   EXPECT_EQ(target, node->target);
   EXPECT_FALSE(overlay.findNode(L"server/share/ä.ini"));
+  const std::wstring longest(UINT16_MAX, L'y');
+  ASSERT_TRUE(log->append(DeltaOp::UpsertFile, longest, target));
+  ASSERT_TRUE(overlay.replay());
+  EXPECT_TRUE(overlay.findNode(longest));
 }
 
 TEST(DeltaShmTest, RejectsCorruptRecordsWithoutAdvancingPastTheLastValidEntry)
 {
   const auto prefix = deltaName();
-  auto log          = DeltaShm::create(prefix.c_str(), 7, 512);
+  auto log          = DeltaShm::create(prefix.c_str(), 7, 4 * windowBytes);
   ASSERT_TRUE(log);
-  auto section = Win32SharedMapping::openReadWrite((prefix + L"_0").c_str());
+  auto section = Win32SharedMapping::openReadWrite(prefix.c_str());
   ASSERT_TRUE(section);
   auto* header = reinterpret_cast<DeltaLogHeader*>(section->writableData());
   ASSERT_TRUE(log->append(DeltaOp::UpsertFile, L"ok", L"first"));
@@ -339,16 +417,16 @@ TEST(DeltaShmTest, RejectsCorruptRecordsWithoutAdvancingPastTheLastValidEntry)
   header->committedBytes.store(0);
   header->nextChunkId.store(2);
   EXPECT_FALSE(MaterializedDelta(*log).replay());
-  header->capacityBytes = UINT64_MAX;
+  header->capacityBytes = UINT32_MAX;
   EXPECT_FALSE(DeltaShm::openReadOnly(prefix.c_str()));
 }
 
 TEST(DeltaShmTest, AbandonedWriterOverwritesUncommittedTailAndRepairsPublicationGap)
 {
   const auto prefix = deltaName();
-  auto writer       = DeltaShm::create(prefix.c_str(), 5, 512);
+  auto writer       = DeltaShm::create(prefix.c_str(), 5, 4 * windowBytes);
   auto reader       = DeltaShm::openReadOnly(prefix.c_str());
-  auto section      = Win32SharedMapping::openReadWrite((prefix + L"_0").c_str());
+  auto section      = Win32SharedMapping::openReadWrite(prefix.c_str());
   ASSERT_TRUE(writer);
   ASSERT_TRUE(reader);
   ASSERT_TRUE(section);
@@ -405,10 +483,10 @@ TEST(DeltaShmTest, AbandonedWriterOverwritesUncommittedTailAndRepairsPublication
   EXPECT_TRUE(overlay.findNode(L"last"));
 }
 
-TEST_F(MaterializedDeltaTest, ConcurrentReadersFollowPublishedChunksWithoutLosingBase)
+TEST_F(MaterializedDeltaTest, ConcurrentReadersFollowPublishedWindowsWithoutLosingBase)
 {
   const auto prefix = deltaName();
-  auto writer       = DeltaShm::create(prefix.c_str(), 9, 512);
+  auto writer       = DeltaShm::create(prefix.c_str(), 9, 4 * windowBytes);
   auto reader       = DeltaShm::openReadOnly(prefix.c_str(), 9);
   ASSERT_TRUE(writer);
   ASSERT_TRUE(reader);
@@ -443,7 +521,7 @@ TEST_F(MaterializedDeltaTest, ConcurrentReadersFollowPublishedChunksWithoutLosin
   for (unsigned index = 0; index < count; ++index) {
     const auto file = std::to_wstring(index) + L".log";
     if (!writer->append(DeltaOp::UpsertFile, L"C:/Data/SKSE/" + file,
-                        L"D:/Output/" + file)) {
+                        std::wstring(8192, L'x') + file)) {
       valid = false;
       break;
     }
@@ -453,7 +531,7 @@ TEST_F(MaterializedDeltaTest, ConcurrentReadersFollowPublishedChunksWithoutLosin
   first.join();
   second.join();
   ASSERT_TRUE(valid.load());
-  EXPECT_TRUE(Win32SharedMapping::openReadOnly((prefix + L"_2").c_str()));
+
   auto late = DeltaShm::openReadOnly(prefix.c_str());
   ASSERT_TRUE(late);
   MaterializedDelta overlayAfterWrites(*late);
@@ -463,14 +541,14 @@ TEST_F(MaterializedDeltaTest, ConcurrentReadersFollowPublishedChunksWithoutLosin
     const auto file = std::to_wstring(index) + L".log";
     const auto node = overlayAfterWrites.findNode(L"C:/Data/SKSE/" + file, base);
     ASSERT_TRUE(node);
-    EXPECT_EQ(L"D:/Output/" + file, node->target);
+    EXPECT_EQ(std::wstring(8192, L'x') + file, node->target);
   }
 }
 
-TEST(DeltaShmTest, IndependentWritersSerializeAcrossChunkBoundaries)
+TEST(DeltaShmTest, IndependentWritersSerializeAcrossWindowBoundaries)
 {
   const auto prefix = deltaName();
-  auto first        = DeltaShm::create(prefix.c_str(), 1, 256);
+  auto first        = DeltaShm::create(prefix.c_str(), 1, 4 * windowBytes);
   auto second       = DeltaShm::openReadWrite(prefix.c_str(), 1);
   ASSERT_TRUE(first);
   ASSERT_TRUE(second);
@@ -481,7 +559,8 @@ TEST(DeltaShmTest, IndependentWritersSerializeAcrossChunkBoundaries)
     start.arrive_and_wait();
     for (unsigned index = 0; index < count; ++index) {
       if (!writer.append(DeltaOp::UpsertFile,
-                         std::wstring(directory) + std::to_wstring(index), L"target")) {
+                         std::wstring(directory) + std::to_wstring(index),
+                         std::wstring(8192, L'x'))) {
         valid = false;
         return;
       }
@@ -500,5 +579,4 @@ TEST(DeltaShmTest, IndependentWritersSerializeAcrossChunkBoundaries)
     EXPECT_EQ(count, children->size());
   }
 }
-
 }  // namespace

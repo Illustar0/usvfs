@@ -11,8 +11,6 @@ namespace usvfs::shared
 {
 namespace
 {
-  constexpr uint64_t deltaCapacity = 16 * 1024 * 1024;
-
   std::wstring childPath(std::wstring_view parent, std::wstring_view name)
   {
     std::wstring path(parent);
@@ -63,7 +61,7 @@ VfsNamespace::VfsNamespace(std::string instanceName, uint32_t generation, bool h
   // Direct injection may attach before the first mount is published.
   const auto prefix =
       string_cast<std::wstring>(m_publication.deltaShmPrefix, CodePage::UTF8);
-  m_delta = host ? DeltaShm::create(prefix.c_str(), 0, deltaCapacity)
+  m_delta = host ? DeltaShm::create(prefix.c_str(), 0)
                  : DeltaShm::openReadWrite(prefix.c_str(), generation);
   if (!m_delta) {
     throw std::runtime_error("cannot initialize VFS delta " +
@@ -90,7 +88,7 @@ VfsPublication VfsNamespace::ensurePublished()
   if (!snapshot) {
     throw std::runtime_error("cannot compile VFS base " + publication.baseShmName);
   }
-  auto delta = DeltaShm::create(prefix.c_str(), publication.generation, deltaCapacity);
+  auto delta = DeltaShm::create(prefix.c_str(), publication.generation);
   if (!delta) {
     throw std::runtime_error("cannot create VFS delta " + publication.deltaShmPrefix);
   }

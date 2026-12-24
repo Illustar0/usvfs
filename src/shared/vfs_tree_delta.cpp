@@ -9,8 +9,6 @@ namespace usvfs::shared
 {
 namespace
 {
-  constexpr uint64_t headerBytes     = sizeof(DeltaLogHeader);
-  constexpr uint64_t minimumCapacity = headerBytes + sizeof(DeltaRecordHeader);
 
   size_t recordSize(const DeltaRecordHeader& record) noexcept
   {
@@ -90,17 +88,63 @@ namespace
     DWORD result;
   };
 
+  constexpr uint32_t windowBytes = DeltaLogHeader::windowBytes;
+  constexpr uint32_t headerBytes = sizeof(DeltaLogHeader);
+  constexpr uint32_t maxRecordBytes =
+      sizeof(DeltaRecordHeader) + 2 * UINT16_MAX * sizeof(wchar_t);
+  static_assert(maxRecordBytes <= windowBytes - headerBytes);
+
+  struct UnmapView
+  {
+    void operator()(std::byte* address) const noexcept { ::UnmapViewOfFile(address); }
+  };
+
+  // A view only borrows section storage. Moving the window does not discard
+  // committed pages, even after the process that wrote them has exited.
+  struct Window
+  {
+    std::unique_ptr<std::byte, UnmapView> view;
+    uint32_t start = 0;
+
+    bool map(HANDLE section, uint32_t offset, DWORD access, bool commit)
+    {
+      if (view && start == offset) {
+        return true;
+      }
+      std::unique_ptr<std::byte, UnmapView> mapped(static_cast<std::byte*>(
+          ::MapViewOfFile(section, access, 0, offset, windowBytes)));
+      if (!mapped) {
+        return false;
+      }
+      if (commit) {
+        if (!::VirtualAlloc(mapped.get(), windowBytes, MEM_COMMIT, PAGE_READWRITE)) {
+          return false;
+        }
+      } else {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!::VirtualQuery(mapped.get(), &region, sizeof(region)) ||
+            region.State != MEM_COMMIT || region.RegionSize < windowBytes ||
+            (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+          return false;
+        }
+      }
+      view  = std::move(mapped);
+      start = offset;
+      return true;
+    }
+  };
+
   struct Chunk
   {
     uint32_t id;
-    Win32SharedMapping mapping;
+    Window mapping;
     const DeltaLogHeader* header;
     SpanReader payload;
     std::atomic<Chunk*> next{nullptr};
 
     DeltaLogHeader* writableHeader() noexcept
     {
-      return reinterpret_cast<DeltaLogHeader*>(mapping.writableData());
+      return reinterpret_cast<DeltaLogHeader*>(mapping.view.get());
     }
 
     std::optional<SpanReader> committed() const noexcept
@@ -122,9 +166,10 @@ namespace
 
 struct DeltaShm::State
 {
-  std::wstring prefix;
-  uint32_t generation;
-  HANDLE mutex = nullptr;
+  HANDLE section      = nullptr;
+  HANDLE mutex        = nullptr;
+  uint32_t generation = 0;
+  uint32_t capacity   = 0;
   std::unique_ptr<Chunk> first;
   Chunk* tail = nullptr;
 
@@ -134,60 +179,76 @@ struct DeltaShm::State
     while (first) {
       first.reset(first->next.load(std::memory_order_relaxed));
     }
-    if (mutex) {
+    if (mutex)
       ::CloseHandle(mutex);
+    if (section)
+      ::CloseHandle(section);
+  }
+
+  bool attach(const wchar_t* prefix, uint32_t expectedGeneration, bool writable,
+              uint32_t createBytes = 0)
+  {
+    const std::wstring name = prefix ? prefix : L"";
+    if (writable) {
+      mutex =
+          ::CreateMutexW(nullptr, FALSE, prefix ? (name + L"_mtx").c_str() : nullptr);
+      if (!mutex)
+        return false;
     }
+    const DWORD access = writable ? FILE_MAP_WRITE : FILE_MAP_READ;
+    if (createBytes) {
+      section = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                                     PAGE_READWRITE | SEC_RESERVE, 0, createBytes,
+                                     prefix ? name.c_str() : nullptr);
+      if (!section || (prefix && ::GetLastError() == ERROR_ALREADY_EXISTS))
+        return false;
+    } else {
+      section = ::OpenFileMappingW(FILE_MAP_READ | access, FALSE, name.c_str());
+      if (!section)
+        return false;
+    }
+    generation = expectedGeneration;
+    capacity   = createBytes;
+    first      = mapChunk(0, createBytes != 0);
+    if (!first)
+      return false;
+    generation = first->header->baseGeneration;
+    capacity   = first->header->capacityBytes;
+    tail       = first.get();
+    return true;
   }
 
-  bool createMutex()
+  std::unique_ptr<Chunk> mapChunk(uint32_t id, bool create = false) const
   {
-    mutex = ::CreateMutexW(nullptr, FALSE,
-                           prefix.empty() ? nullptr : (prefix + L"_mtx").c_str());
-    return mutex != nullptr;
-  }
-
-  std::unique_ptr<Chunk> mapChunk(uint32_t id, uint64_t capacity = 0) const
-  {
-    const auto name =
-        prefix.empty() ? std::wstring{} : prefix + L"_" + std::to_wstring(id);
-    const auto* section = name.empty() ? nullptr : name.c_str();
-    auto mapping = capacity ? Win32SharedMapping::createNewReadWrite(section, capacity)
-                   : mutex  ? Win32SharedMapping::openReadWrite(section)
-                            : Win32SharedMapping::openReadOnly(section);
-    if (!mapping) {
+    if (id && id >= capacity / windowBytes)
       return {};
+    auto chunk = std::make_unique<Chunk>();
+    if (!chunk->mapping.map(section, id * windowBytes,
+                            mutex ? FILE_MAP_WRITE : FILE_MAP_READ, create))
+      return {};
+    if (create) {
+      auto* initial = std::construct_at(
+          reinterpret_cast<DeltaLogHeader*>(chunk->mapping.view.get()));
+      initial->capacityBytes  = capacity;
+      initial->baseGeneration = generation;
     }
-    if (capacity) {
-      auto* header =
-          std::construct_at(reinterpret_cast<DeltaLogHeader*>(mapping->writableData()));
-      header->capacityBytes  = capacity;
-      header->baseGeneration = generation;
-    }
-    const auto reader  = mapping->reader();
-    const auto* header = reader.ptrAt<DeltaLogHeader>(0);
-    if (!header || header->magic != 0x31445655 || header->version != 1 ||
+    chunk->id          = id;
+    const auto* header = chunk->writableHeader();
+    if (header->magic != 0x31445655 || header->windowSize != windowBytes ||
         ((generation || id) && header->baseGeneration != generation) ||
-        header->capacityBytes < minimumCapacity) {
+        !header->capacityBytes || header->capacityBytes > DeltaLogHeader::maxCapacity ||
+        header->capacityBytes % windowBytes ||
+        (id && header->capacityBytes != capacity))
       return {};
-    }
-    const auto payload =
-        reader.subspan(headerBytes, header->capacityBytes - headerBytes);
-    if (!payload) {
-      return {};
-    }
-    auto chunk     = std::make_unique<Chunk>();
-    chunk->id      = id;
-    chunk->mapping = std::move(*mapping);
     chunk->header  = header;
-    chunk->payload = *payload;
-    if (!chunk->committed()) {
+    chunk->payload = SpanReader(
+        {chunk->mapping.view.get() + headerBytes, windowBytes - headerBytes});
+    if (!chunk->committed())
       return {};
-    }
     return chunk;
   }
 
-  // Acquire the writer's link before opening the initialized section. Concurrent
-  // readers may race to cache it; only the winning view stays pinned.
+  // Only the winning view stays pinned when readers follow a new window together.
   Chunk* follow(Chunk& current) const
   {
     const auto id = current.header->nextChunkId.load(std::memory_order_acquire);
@@ -283,11 +344,7 @@ struct DeltaShm::State
     if (required <= tail->payload.size() - committed->size()) {
       return committed->size();
     }
-    if (tail->id == UINT32_MAX) {
-      return std::nullopt;
-    }
-    auto next =
-        mapChunk(tail->id + 1, headerBytes + std::max(first->payload.size(), required));
+    auto next = mapChunk(tail->id + 1, true);
     if (!next) {
       return std::nullopt;
     }
@@ -302,41 +359,26 @@ struct DeltaShm::State
 std::optional<DeltaShm> DeltaShm::create(const wchar_t* prefix, uint32_t baseGeneration,
                                          uint64_t capacityBytes)
 {
-  if ((prefix && !*prefix) || capacityBytes < minimumCapacity) {
+  if ((prefix && !*prefix) || !capacityBytes ||
+      capacityBytes > DeltaLogHeader::maxCapacity || capacityBytes % windowBytes) {
     return std::nullopt;
   }
-  auto state        = std::make_shared<State>();
-  state->prefix     = prefix ? prefix : L"";
-  state->generation = baseGeneration;
-  if (!state->createMutex()) {
+  auto state = std::make_shared<State>();
+  if (!state->attach(prefix, baseGeneration, true,
+                     static_cast<uint32_t>(capacityBytes))) {
     return std::nullopt;
   }
-  state->first = state->mapChunk(0, capacityBytes);
-  if (!state->first) {
-    return std::nullopt;
-  }
-  state->tail = state->first.get();
   return DeltaShm(std::move(state));
 }
 
 std::optional<DeltaShm> DeltaShm::open(const wchar_t* prefix, uint32_t generation,
                                        bool writable)
 {
-  if (!prefix || !*prefix) {
+  if (!prefix || !*prefix)
     return std::nullopt;
-  }
-  auto state        = std::make_shared<State>();
-  state->prefix     = prefix;
-  state->generation = generation;
-  if (writable && !state->createMutex()) {
+  auto state = std::make_shared<State>();
+  if (!state->attach(prefix, generation, writable))
     return std::nullopt;
-  }
-  state->first = state->mapChunk(0);
-  if (!state->first) {
-    return std::nullopt;
-  }
-  state->generation = state->first->header->baseGeneration;
-  state->tail       = state->first.get();
   return DeltaShm(std::move(state));
 }
 
@@ -387,7 +429,7 @@ bool DeltaShm::append(DeltaOp op, std::wstring_view path, std::wstring_view targ
   }
   auto& tail        = *m_state->tail;
   auto* chunkHeader = tail.writableHeader();
-  auto* output      = tail.mapping.writableData() + sizeof(DeltaLogHeader) + *offset;
+  auto* output      = tail.mapping.view.get() + sizeof(DeltaLogHeader) + *offset;
   std::memcpy(output, &header, sizeof(header));
   size_t used = sizeof(header);
   for (const auto text : {path, target}) {
