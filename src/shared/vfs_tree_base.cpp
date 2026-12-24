@@ -349,17 +349,24 @@ std::optional<BaseSnapshot> BaseSnapshot::compile(const StagingTree& staging,
   // Keys borrow the immutable staging strings. Pool reallocations only change
   // addresses, so store offsets for exact, case-sensitive prefix matches.
   std::unordered_map<std::wstring_view, uint32_t> parentOffsets;
-  const auto appendTarget = [&](std::wstring_view target, BaseNode& node) {
-    if (!target.empty() && isSeparator(target.back())) {
+  std::wstring_view lastParent;
+  uint32_t lastParentOffset = 0;
+  const auto appendTarget   = [&](std::wstring_view target, BaseNode& node) {
+    if (target.empty() || !isSeparator(target.back())) {
+      return appendString(pool, target, node.targetCharOffset, node.targetCharLen);
+    }
+    if (target != lastParent) {
       const auto [parent, inserted] =
           parentOffsets.try_emplace(target, static_cast<uint32_t>(pool.size()));
-      if (!inserted) {
-        node.targetCharOffset = parent->second;
-        node.targetCharLen    = static_cast<uint16_t>(target.size());
-        return true;
+      lastParent       = parent->first;
+      lastParentOffset = parent->second;
+      if (inserted) {
+        return appendString(pool, target, node.targetCharOffset, node.targetCharLen);
       }
     }
-    return appendString(pool, target, node.targetCharOffset, node.targetCharLen);
+    node.targetCharOffset = lastParentOffset;
+    node.targetCharLen    = static_cast<uint16_t>(target.size());
+    return true;
   };
 
   // Assign parents before their children so the nearest target is already known.
