@@ -4,6 +4,7 @@
 
 #include "test_helpers.h"
 #include "winapi.h"
+#include <winioctl.h>
 
 namespace test
 {
@@ -234,6 +235,89 @@ void recursive_copy_files(const path& src_path, const path& dest_path, bool over
   }
   for (auto r : recurse)
     recursive_copy_files(src_path / r, dest_path / r, overwrite);
+}
+
+TemporaryDirectory::TemporaryDirectory(std::wstring_view prefix)
+    : root(std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+           (std::wstring(prefix) + std::to_wstring(::GetCurrentProcessId())))
+{
+  if (!::CreateDirectoryW(root.c_str(), nullptr)) {
+    throw_testWinFuncFailed("CreateDirectoryW");
+  }
+}
+
+TemporaryDirectory::~TemporaryDirectory()
+{
+  try {
+    clear();
+  } catch (const std::exception& error) {
+    ::OutputDebugStringA(error.what());
+  }
+}
+
+void TemporaryDirectory::clear()
+{
+  if (!ownsRoot) {
+    return;
+  }
+  while (!junctions.empty()) {
+    if (!::RemoveDirectoryW(junctions.back().c_str())) {
+      throw_testWinFuncFailed("RemoveDirectoryW");
+    }
+    junctions.pop_back();
+  }
+  std::filesystem::remove_all(root);
+  ownsRoot = false;
+}
+
+void TemporaryDirectory::createJunction(const path& link, const path& target)
+{
+  if (!::CreateDirectoryW(link.c_str(), nullptr)) {
+    throw_testWinFuncFailed("CreateDirectoryW");
+  }
+  junctions.push_back(link);
+  const HANDLE handle = ::CreateFileW(
+      link.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    throw_testWinFuncFailed("CreateFileW");
+  }
+  const std::unique_ptr<void, decltype(&::CloseHandle)> directory(handle,
+                                                                  ::CloseHandle);
+
+  // Mount-point offsets are relative to paths. The data length excludes the
+  // eight-byte reparse header but includes both terminators.
+  struct MountPoint
+  {
+    DWORD tag;
+    WORD dataLength;
+    WORD reserved;
+    WORD substituteOffset;
+    WORD substituteLength;
+    WORD printOffset;
+    WORD printLength;
+    wchar_t paths[(MAXIMUM_REPARSE_DATA_BUFFER_SIZE - 16) / sizeof(wchar_t)];
+  } point{};
+  static_assert(offsetof(MountPoint, paths) == 16);
+  const auto substitute = LR"(\??\)" + target.native();
+  const auto& printable = target.native();
+  const size_t chars    = substitute.size() + 1 + printable.size() + 1;
+  if (chars > std::size(point.paths)) {
+    throw std::length_error("Junction target exceeds the reparse buffer");
+  }
+  point.tag              = IO_REPARSE_TAG_MOUNT_POINT;
+  point.dataLength       = static_cast<WORD>(8 + chars * sizeof(wchar_t));
+  point.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+  point.printOffset      = point.substituteLength + sizeof(wchar_t);
+  point.printLength      = static_cast<WORD>(printable.size() * sizeof(wchar_t));
+  std::copy(substitute.begin(), substitute.end(), point.paths);
+  std::copy(printable.begin(), printable.end(), point.paths + substitute.size() + 1);
+  DWORD returned = 0;
+  if (!::DeviceIoControl(directory.get(), FSCTL_SET_REPARSE_POINT, &point,
+                         8 + point.dataLength, nullptr, 0, &returned, nullptr)) {
+    throw_testWinFuncFailed("FSCTL_SET_REPARSE_POINT");
+  }
 }
 
 ScopedLoadLibrary::ScopedLoadLibrary(const wchar_t* dll_path)

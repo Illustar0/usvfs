@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <format>
 #include <memory>
+#include <vector>
 
 namespace test
 {
@@ -115,6 +116,23 @@ private:
 };
 
 using std::filesystem::path;
+
+class TemporaryDirectory
+{
+public:
+  explicit TemporaryDirectory(std::wstring_view prefix);
+  TemporaryDirectory(const TemporaryDirectory&)            = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+  ~TemporaryDirectory();
+
+  const path root;
+  void createJunction(const path& link, const path& target);
+  void clear();
+
+private:
+  std::vector<path> junctions;
+  bool ownsRoot = true;
+};
 
 // path functions assume they are called by a test executable
 // (calculate the requested path relative to the current executable path)
