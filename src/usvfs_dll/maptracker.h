@@ -220,39 +220,35 @@ public:
   // A replacement installed since the lookup must survive deletion of the old file.
   void removeMapping(const HookContext::Ptr& context, bool directory = false)
   {
-    auto& vfs            = context->vfs();
-    bool dontAddToDelete = false;
-    bool addToDelete     = false;
-    if (wasRerouted()) {
-      addToDelete = vfs.removeMapping(m_RealPath, m_ReroutedPath->str());
-      if (!directory) {
-        // check if this file was the last file inside a "fake" directory then remove it
-        // and possibly also its fake empty parent folders:
-        std::wstring parent = m_ReroutedPath->str();
-        while (true) {
-          parent = fs::path(parent).parent_path().wstring();
-          if (k32FakeDirTracker.contains(parent)) {
-            dontAddToDelete = true;
-            if (RemoveDirectoryW(shared::toWin32Path(parent).c_str())) {
-              k32FakeDirTracker.erase(parent);
-              spdlog::get("usvfs")->info("removed empty fake directory: {}",
-                                         shared::string_cast<std::string>(parent));
-            } else if (GetLastError() != ERROR_DIR_NOT_EMPTY) {
-              auto error = GetLastError();
-              spdlog::get("usvfs")->warn("removing fake directory failed: {}, error={}",
-                                         shared::string_cast<std::string>(parent),
-                                         error);
-              break;
-            }
-          } else
-            break;
-        }
-      }
-    } else {
-      addToDelete = vfs.resolveCreateTarget(m_RealPath).has_value();
+    auto& vfs = context->vfs();
+    if (!wasRerouted()) {
+      vfs.removeWithTombstone(m_RealPath);
+      return;
     }
-    if (addToDelete && !dontAddToDelete) {
-      vfs.addTombstone(m_RealPath, m_ReroutedPath ? m_ReroutedPath->str() : m_RealPath);
+
+    const auto& target = m_ReroutedPath->str();
+    bool hasFakeParent = false;
+    if (!directory) {
+      std::wstring parent = fs::path(target).parent_path().wstring();
+      while (k32FakeDirTracker.contains(parent)) {
+        hasFakeParent = true;
+        if (RemoveDirectoryW(shared::toWin32Path(parent).c_str())) {
+          k32FakeDirTracker.erase(parent);
+          spdlog::get("usvfs")->info("removed empty fake directory: {}",
+                                     shared::string_cast<std::string>(parent));
+        } else if (GetLastError() != ERROR_DIR_NOT_EMPTY) {
+          auto error = GetLastError();
+          spdlog::get("usvfs")->warn("removing fake directory failed: {}, error={}",
+                                     shared::string_cast<std::string>(parent), error);
+          break;
+        }
+        parent = fs::path(parent).parent_path().wstring();
+      }
+    }
+    if (hasFakeParent) {
+      vfs.removeMapping(m_RealPath, target);
+    } else {
+      vfs.removeWithTombstone(m_RealPath, target);
     }
   }
 

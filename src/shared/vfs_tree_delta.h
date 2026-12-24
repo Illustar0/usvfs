@@ -101,6 +101,9 @@ public:
   ~MaterializedDelta();
   bool replay(const BaseSnapshotView* base = nullptr);
   uint64_t localSeq() const noexcept;
+  uint32_t appendConditionalTombstone(const BaseSnapshotView* base,
+                                      std::wstring_view path,
+                                      std::optional<std::wstring_view> expectedTarget);
   bool appendIfApplicable(const BaseSnapshotView* base, DeltaOp op,
                           std::wstring_view path, std::wstring_view target,
                           VfsNodeFlags flags = 0, bool overwrite = true);

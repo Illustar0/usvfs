@@ -56,6 +56,9 @@ public:
                          VfsNodeFlags flags = VFS_FLAG_DIRECTORY,
                          bool overwrite     = true);
   bool removeMapping(std::wstring_view path, std::wstring_view expectedTarget = {});
+  bool
+  removeWithTombstone(std::wstring_view path,
+                      std::optional<std::wstring_view> expectedTarget = std::nullopt);
   bool addTombstone(std::wstring_view path, std::wstring_view recreateTarget);
   bool setInverse(std::wstring_view source, std::wstring_view target,
                   bool overwrite = true);

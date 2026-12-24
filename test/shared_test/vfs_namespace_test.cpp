@@ -146,6 +146,51 @@ TEST_F(ConcurrentNamespaceTest, ConditionalRemoversPreserveAConcurrentReplacemen
   }
 }
 
+TEST_F(ConcurrentNamespaceTest, MappedDeletionCannotTombstoneAConcurrentReplacement)
+{
+  for (size_t round = 0; round < rounds; ++round) {
+    ASSERT_TRUE(host.addFile(pathFor(round), L"original"));
+  }
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t index) {
+    if (index == 0) {
+      return writer.addFile(path, L"replacement");
+    }
+    return writer.removeWithTombstone(path, L"original");
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    const auto& successes = results[round];
+    EXPECT_TRUE(successes.front());
+    EXPECT_LE(std::count(successes.begin() + 1, successes.end(), true), 1);
+    const auto path = pathFor(round);
+    EXPECT_FALSE(host.findTombstone(path));
+    const auto node = host.findNode(path);
+    ASSERT_TRUE(node);
+    EXPECT_EQ(L"replacement", node->target);
+  }
+}
+
+TEST_F(ConcurrentNamespaceTest, PhysicalDeletionCannotTombstoneAConcurrentMapping)
+{
+  ASSERT_TRUE(host.addDirectory(L"Data", L"output", VFS_FLAG_CREATETARGET));
+  const auto results = race([](VfsNamespace& writer, const auto& path, size_t index) {
+    if (index == 0) {
+      return writer.removeWithTombstone(path);
+    }
+    return writer.addFile(path, L"replacement");
+  });
+  for (size_t round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    const auto& successes = results[round];
+    EXPECT_EQ(0, std::count(successes.begin() + 1, successes.end(), false));
+    const auto path = pathFor(round);
+    EXPECT_FALSE(host.findTombstone(path));
+    const auto node = host.findNode(path);
+    ASSERT_TRUE(node);
+    EXPECT_EQ(L"replacement", node->target);
+  }
+}
+
 enum class NamespaceMode
 {
   Staging,
@@ -273,21 +318,52 @@ TEST_F(VfsNamespaceTest, OnlyTheDeletingHostRecreatesAtTheOriginalTarget)
   EXPECT_EQ(L"D:\\Output\\new", reader.resolveCreateTarget(L"C:/temp/new"));
 }
 
+TEST_F(VfsNamespaceTest, MappedDeletionRequiresTheExpectedTargetAndGrantsOwnership)
+{
+  constexpr auto path = L"Data/mapped.ini";
+  ASSERT_TRUE(host.addDirectory(L"Data", L"output", VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(host.addFile(path, L"original"));
+  auto other = attach();
+  EXPECT_FALSE(other.removeWithTombstone(path, L"stale"));
+  EXPECT_FALSE(host.findTombstone(path));
+  ASSERT_TRUE(other.removeWithTombstone(path, L"original"));
+  EXPECT_FALSE(host.findNode(path));
+  EXPECT_EQ(L"original", host.findTombstone(path));
+  EXPECT_FALSE(host.findRecreateTarget(path));
+  EXPECT_EQ(L"original", other.findRecreateTarget(path));
+}
+
+TEST_F(VfsNamespaceTest, PhysicalDeletionRequiresAnUnmappedPathUnderACreateTarget)
+{
+  constexpr auto path = L"Data/physical.ini";
+  auto other          = attach();
+  EXPECT_FALSE(other.removeWithTombstone(path));
+  EXPECT_FALSE(host.findTombstone(path));
+  ASSERT_TRUE(host.addDirectory(L"Data", L"output", VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(other.removeWithTombstone(path));
+  EXPECT_EQ(path, host.findTombstone(path));
+  EXPECT_EQ(path, other.findRecreateTarget(path));
+  ASSERT_TRUE(host.addFile(path, L"replacement"));
+  EXPECT_FALSE(other.removeWithTombstone(path));
+  EXPECT_FALSE(host.findTombstone(path));
+  const auto node = host.findNode(path);
+  ASSERT_TRUE(node);
+  EXPECT_EQ(L"replacement", node->target);
+}
+
 TEST_F(VfsNamespaceTest, OnlyTheLatestDeleterCanRecreateAtTheSameTarget)
 {
   constexpr auto path   = L"Data/plugin.ini";
   constexpr auto target = LR"(D:\Mod\plugin.ini)";
   ASSERT_TRUE(host.addDirectory(L"Data", LR"(D:\Output)", VFS_FLAG_CREATETARGET));
   ASSERT_TRUE(host.addFile(path, target));
-  ASSERT_TRUE(host.removeMapping(path, target));
-  ASSERT_TRUE(host.addTombstone(path, target));
+  ASSERT_TRUE(host.removeWithTombstone(path, target));
   auto other = attach();
   ASSERT_EQ(target, host.findRecreateTarget(path));
   EXPECT_FALSE(other.findRecreateTarget(path));
 
   ASSERT_TRUE(other.addFile(path, target));
-  ASSERT_TRUE(other.removeMapping(path, target));
-  ASSERT_TRUE(other.addTombstone(path, target));
+  ASSERT_TRUE(other.removeWithTombstone(path, target));
 
   EXPECT_EQ(target, host.findTombstone(path));
   EXPECT_FALSE(host.findRecreateTarget(path));

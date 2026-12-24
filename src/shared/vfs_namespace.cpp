@@ -428,6 +428,31 @@ bool VfsNamespace::removeMapping(std::wstring_view path,
                                             expectedTarget);
 }
 
+bool VfsNamespace::removeWithTombstone(std::wstring_view path,
+                                       std::optional<std::wstring_view> expectedTarget)
+{
+  std::unique_lock lock(m_mutex);
+  if (expectedTarget && expectedTarget->empty()) {
+    return false;
+  }
+  Tombstone tombstone{std::wstring(expectedTarget.value_or(path))};
+  if (m_frozen) {
+    tombstone.deletionSequence =
+        m_materialized->appendConditionalTombstone(base(), path, expectedTarget);
+    if (!tombstone.deletionSequence) {
+      return false;
+    }
+  } else if (expectedTarget) {
+    if (!m_staging.removeNode(path, *expectedTarget)) {
+      return false;
+    }
+  } else if (m_staging.findNode(path) || !m_staging.resolveCreateTarget(path)) {
+    return false;
+  }
+  m_tombstones.insert_or_assign(normalizeVfsPathKey(path), std::move(tombstone));
+  return true;
+}
+
 bool VfsNamespace::addTombstone(std::wstring_view path,
                                 std::wstring_view recreateTarget)
 {

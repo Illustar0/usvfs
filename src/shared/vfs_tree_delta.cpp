@@ -715,6 +715,25 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
   return cursor.end == limit.end;
 }
 
+uint32_t MaterializedDelta::appendConditionalTombstone(
+    const BaseSnapshotView* base, std::wstring_view path,
+    std::optional<std::wstring_view> expectedTarget)
+{
+  const auto canCommit = [&] {
+    if (!replay(base)) {
+      return false;
+    }
+    const auto node = findNode(path, base);
+    if (!expectedTarget) {
+      return !node && resolveCreateTarget(path, base).has_value();
+    }
+    return node && ntCiEquals(normalizeVfsPathKey(node->target),
+                              normalizeVfsPathKey(*expectedTarget));
+  };
+  return m_state->log->append(DeltaOp::DeleteTombstone, path,
+                              expectedTarget.value_or(path), 0, true, canCommit);
+}
+
 bool MaterializedDelta::appendIfApplicable(const BaseSnapshotView* base, DeltaOp op,
                                            std::wstring_view path,
                                            std::wstring_view target, VfsNodeFlags flags,
