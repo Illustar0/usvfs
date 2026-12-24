@@ -20,16 +20,18 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 */
 #pragma once
 
-#include <directory_tree.h>
 #include <stringcast.h>
+#include <stringutils.h>
 #include <vfs_namespace.h>
 
 namespace usvfs
 {
 namespace shared
 {
+  using TreeFlags                              = VfsNodeFlags;
+  inline constexpr TreeFlags FLAG_DIRECTORY    = VFS_FLAG_DIRECTORY;
+  inline constexpr TreeFlags FLAG_DUMMY        = VFS_FLAG_DUMMY;
   inline constexpr TreeFlags FLAG_CREATETARGET = VFS_FLAG_CREATETARGET;
-  static_assert(FLAG_DIRECTORY == VFS_FLAG_DIRECTORY && FLAG_DUMMY == VFS_FLAG_DUMMY);
 }  // namespace shared
 
 struct RedirectionDataLocal

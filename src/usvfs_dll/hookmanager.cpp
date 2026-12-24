@@ -26,7 +26,6 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "hooks/ntdll.h"
 #include "usvfs.h"
 #include <VersionHelpers.h>
-#include <directory_tree.h>
 #include <logging.h>
 #include <shmlogger.h>
 #include <usvfsparameters.h>
