@@ -178,30 +178,42 @@ std::optional<std::wstring> VfsNamespace::findInverse(std::wstring_view source) 
   return std::nullopt;
 }
 
-std::optional<std::wstring> VfsNamespace::findTombstone(std::wstring_view path,
-                                                        TombstoneUse use) const
+std::optional<std::wstring> VfsNamespace::localTombstone(std::wstring_view path) const
+{
+  if (m_tombstones.empty()) {
+    return std::nullopt;
+  }
+  const auto found = m_tombstones.find(normalizeVfsPathKey(path));
+  return found == m_tombstones.end() ? std::nullopt : std::optional(found->second);
+}
+
+std::optional<std::wstring> VfsNamespace::findTombstone(std::wstring_view path) const
 {
   std::shared_lock lock(m_mutex);
   if (!m_frozen) {
-    if (m_tombstones.empty()) {
-      return std::nullopt;
-    }
-    const auto found = m_tombstones.find(normalizeVfsPathKey(path));
-    return found == m_tombstones.end() ? std::nullopt : std::optional(found->second);
+    return localTombstone(path);
+  }
+  const auto* delta = overlay();
+  return delta ? delta->findTombstone(path) : std::nullopt;
+}
+
+std::optional<std::wstring>
+VfsNamespace::findRecreateTarget(std::wstring_view path) const
+{
+  std::shared_lock lock(m_mutex);
+  if (!m_frozen) {
+    return localTombstone(path);
   }
   const auto* delta = overlay();
   if (!delta) {
     return std::nullopt;
   }
   auto deleted = delta->findTombstone(path);
-  if (deleted && use == TombstoneUse::Recreate) {
-    // Only the deleting process may rewrite the original mod in place. Other
-    // processes use the normal create-target path, including parent creation.
-    const auto local = m_tombstones.find(normalizeVfsPathKey(path));
-    if ((local == m_tombstones.end() || local->second != *deleted) &&
-        delta->resolveCreateTarget(path, base())) {
-      return std::nullopt;
-    }
+  // Only the deleting process may rewrite the original mod in place. Other
+  // processes use the normal create-target path, including parent creation.
+  if (deleted && localTombstone(path) != deleted &&
+      delta->resolveCreateTarget(path, base())) {
+    return std::nullopt;
   }
   return deleted;
 }

@@ -62,13 +62,8 @@ public:
 
   std::optional<DecodedChildEntry> findNode(std::wstring_view path) const;
   std::optional<std::wstring> findInverse(std::wstring_view source) const;
-  enum class TombstoneUse
-  {
-    Lookup,
-    Recreate
-  };
-  std::optional<std::wstring>
-  findTombstone(std::wstring_view path, TombstoneUse use = TombstoneUse::Lookup) const;
+  std::optional<std::wstring> findTombstone(std::wstring_view path) const;
+  std::optional<std::wstring> findRecreateTarget(std::wstring_view path) const;
   std::optional<std::wstring> resolveCreateTarget(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
   listDirectoryChildren(std::wstring_view path) const;
@@ -85,6 +80,7 @@ private:
   const BaseSnapshotView* base() const noexcept;
   const MaterializedDelta* overlay() const;
   std::optional<DecodedChildEntry> lookup(std::wstring_view path) const;
+  std::optional<std::wstring> localTombstone(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
   childrenOf(std::wstring_view path) const;
   bool setInverseLocked(std::wstring_view source, std::wstring_view target,

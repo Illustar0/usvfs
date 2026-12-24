@@ -265,11 +265,10 @@ TEST_F(VfsNamespaceTest, OnlyTheDeletingHostRecreatesAtTheOriginalTarget)
 {
   ASSERT_TRUE(host.addDirectory(L"C:/temp", L"D:\\Output", VFS_FLAG_CREATETARGET));
   ASSERT_TRUE(host.addTombstone(L"C:/temp/deleted", L"D:\\deleted"));
-  auto reader             = attach();
-  constexpr auto recreate = VfsNamespace::TombstoneUse::Recreate;
+  auto reader = attach();
   EXPECT_EQ(L"D:\\deleted", reader.findTombstone(L"c:/TEMP/DELETED"));
-  EXPECT_EQ(L"D:\\deleted", host.findTombstone(L"C:/temp/deleted", recreate));
-  EXPECT_FALSE(reader.findTombstone(L"C:/temp/deleted", recreate));
+  EXPECT_EQ(L"D:\\deleted", host.findRecreateTarget(L"C:/temp/deleted"));
+  EXPECT_FALSE(reader.findRecreateTarget(L"C:/temp/deleted"));
   EXPECT_EQ(L"D:\\Output\\deleted", reader.resolveCreateTarget(L"C:/temp/deleted"));
   EXPECT_EQ(L"D:\\Output\\new", reader.resolveCreateTarget(L"C:/temp/new"));
 }
@@ -279,6 +278,38 @@ TEST_F(VfsNamespaceTest, ReaderSeesTombstonesAddedAfterPublication)
   auto reader = attach();
   ASSERT_TRUE(host.addTombstone(L"C:/temp/from_host", L"D:\\from_host"));
   EXPECT_EQ(L"D:\\from_host", reader.findTombstone(L"c:/TEMP/FROM_HOST"));
+}
+
+TEST_F(VfsNamespaceTest, ChildTombstoneSurvivesAnAbsentOrRemovedParent)
+{
+  auto reader          = attach();
+  constexpr auto child = L"Data/sub/deleted.ini";
+  ASSERT_TRUE(host.addTombstone(child, L"original"));
+  EXPECT_FALSE(reader.findNode(L"Data"));
+  EXPECT_EQ(L"original", reader.findTombstone(child));
+
+  ASSERT_TRUE(host.addDirectory(L"Data", L"directory"));
+  ASSERT_TRUE(host.addFile(L"Data/sub/live.ini", L"live"));
+  ASSERT_TRUE(host.removeMapping(L"Data"));
+  EXPECT_FALSE(reader.findNode(L"Data"));
+  EXPECT_EQ(L"original", reader.findTombstone(child));
+  ASSERT_TRUE(host.addDirectory(L"Data", L"new directory"));
+  EXPECT_FALSE(reader.findNode(L"Data/sub"));
+  EXPECT_EQ(L"original", reader.findTombstone(child));
+}
+
+TEST_F(VfsNamespaceTest, ReplacingAnEmptyDirectoryWithAFileClearsChildTombstones)
+{
+  constexpr auto child = L"Data/deleted.ini";
+  ASSERT_TRUE(host.addDirectory(L"Data", L"directory"));
+  auto reader = attach();
+  ASSERT_TRUE(host.addTombstone(child, L"original"));
+  ASSERT_EQ(L"original", reader.findTombstone(child));
+
+  ASSERT_TRUE(host.addFile(L"Data", L"file"));
+  EXPECT_FALSE(reader.findTombstone(child));
+  ASSERT_TRUE(host.addDirectory(L"Data", L"new directory"));
+  EXPECT_FALSE(reader.findTombstone(child));
 }
 
 TEST_F(VfsNamespaceTest, ReplacementClearsTheReadersTombstone)

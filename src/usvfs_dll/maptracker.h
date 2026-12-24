@@ -454,8 +454,7 @@ public:
     result.m_RealPath = treeKeyOf(*path);
 
     const auto& vfs = context->vfs();
-    auto target     = vfs.findTombstone(result.m_RealPath,
-                                        shared::VfsNamespace::TombstoneUse::Recreate);
+    auto target     = vfs.findRecreateTarget(result.m_RealPath);
     if (!target) {
       target = vfs.resolveCreateTarget(result.m_RealPath);
     }
@@ -516,8 +515,7 @@ private:
                     bool inverse)
   {
     m_RealPath = treeKeyOf(path);
-    if (const auto deleted = vfs.findTombstone(
-            m_RealPath, shared::VfsNamespace::TombstoneUse::Recreate)) {
+    if (const auto deleted = vfs.findRecreateTarget(m_RealPath)) {
       rerouteTo(*deleted);
       m_NewReroute = wasRerouted();
     } else if (inverse) {

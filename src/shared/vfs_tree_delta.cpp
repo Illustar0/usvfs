@@ -390,12 +390,28 @@ namespace
   {
     std::wstring name;
     std::wstring target;
-    VfsNodeFlags flags   = VFS_FLAG_DIRECTORY | VFS_FLAG_DUMMY;
-    bool explicitOverlay = false;
-    bool removed         = false;
-    bool hideBase        = false;
+    std::wstring tombstoneTarget;
+    uint32_t deletionSequence = 0;
+    VfsNodeFlags flags        = VFS_FLAG_DIRECTORY | VFS_FLAG_DUMMY;
+    bool explicitOverlay      = false;
+    bool removed              = false;
+    bool hideBase             = false;
     std::unordered_map<std::wstring, std::unique_ptr<OverlayNode>, NtCiHash, NtCiEqual>
         children;
+
+    void removeMappings()
+    {
+      std::erase_if(children, [](const auto& entry) {
+        auto& child = *entry.second;
+        child.removeMappings();
+        return !child.deletionSequence && child.children.empty();
+      });
+      target.clear();
+      flags           = VFS_FLAG_DIRECTORY | VFS_FLAG_DUMMY;
+      explicitOverlay = false;
+      removed         = true;
+      hideBase        = true;
+    }
 
     const OverlayNode* child(std::wstring_view component) const
     {
@@ -525,7 +541,6 @@ struct MaterializedDelta::State
   mutable std::shared_mutex mutex;
   OverlayNode root;
   bool baseCleared = false;
-  PathTable tombstones;
   PathTable inverse;
 
   EffectiveNode start(const BaseSnapshotView* base) const
@@ -553,35 +568,45 @@ struct MaterializedDelta::State
 
   // A removed subtree must not resurface when a later upsert recreates only
   // one descendant. Its implicit parent keeps the old base branch hidden.
-  OverlayNode* ensurePath(std::wstring_view path, const BaseSnapshotView* base)
+  OverlayNode* ensurePath(std::wstring_view path, const BaseSnapshotView* base,
+                          DeltaOp op)
   {
     VfsPathComponents parts(path);
     auto parent = start(base);
     auto* node  = &root;
     for (auto name = parts.next(); !name.empty(); name = parts.next()) {
-      if (!(parent.flags & VFS_FLAG_DIRECTORY)) {
+      if (op != DeltaOp::DeleteTombstone && !(parent.flags & VFS_FLAG_DIRECTORY)) {
         return nullptr;
       }
-      auto found = node->children.find(name);
+      const auto baseId = baseChild(base, parent.baseId, name);
+      auto found        = node->children.find(name);
       if (found == node->children.end()) {
-        auto child  = std::make_unique<OverlayNode>();
-        child->name = name;
-        found       = node->children.emplace(name, std::move(child)).first;
+        auto child     = std::make_unique<OverlayNode>();
+        child->name    = name;
+        child->removed = op == DeltaOp::DeleteTombstone && !baseId;
+        found          = node->children.emplace(name, std::move(child)).first;
       }
-      node          = found->second.get();
-      node->removed = false;
-      parent        = *mergeNode(node, base, baseChild(base, parent.baseId, name));
+      node = found->second.get();
+      if (op == DeltaOp::DeleteTombstone) {
+        parent.baseId = node->hideBase ? 0 : baseId;
+        continue;
+      }
+      if (node->removed) {
+        node->removed = false;
+        node->tombstoneTarget.clear();
+        node->deletionSequence = 0;
+      }
+      parent = *mergeNode(node, base, baseId);
     }
     return node;
   }
 
-  void apply(const Record& record, const BaseSnapshotView* base)
+  void apply(const Record& record, const BaseSnapshotView* base, uint32_t sequence)
   {
     const auto op = record.header.op;
     if (op == DeltaOp::ClearAll) {
       root.children.clear();
       inverse.clear();
-      tombstones.clear();
       baseCleared = true;
       return;
     }
@@ -595,23 +620,22 @@ struct MaterializedDelta::State
       return;
     }
 
-    const auto existing = lookup(key, base);
     if (op == DeltaOp::DeleteTombstone) {
-      tombstones.insert_or_assign(key, std::wstring(record.target));
+      auto* node = ensurePath(key, base, op);
+      node->removeMappings();
+      node->tombstoneTarget  = record.target;
+      node->deletionSequence = sequence;
+      return;
     }
-    if (op == DeltaOp::RemoveMapping || op == DeltaOp::DeleteTombstone) {
-      if (!existing || (op == DeltaOp::RemoveMapping && !record.target.empty() &&
+
+    const auto existing = lookup(key, base);
+    if (op == DeltaOp::RemoveMapping) {
+      if (!existing || (!record.target.empty() &&
                         !ntCiEquals(normalizeVfsPathKey(existing->target.copy()),
                                     normalizeVfsPathKey(record.target)))) {
         return;
       }
-      auto* node = ensurePath(key, base);
-      node->children.clear();
-      node->target.clear();
-      node->flags           = VFS_FLAG_DIRECTORY | VFS_FLAG_DUMMY;
-      node->explicitOverlay = false;
-      node->removed         = true;
-      node->hideBase        = true;
+      ensurePath(key, base, op)->removeMappings();
       return;
     }
 
@@ -619,7 +643,7 @@ struct MaterializedDelta::State
     if (existing && !canReplace(*existing, directory, record.header.overwrite, base)) {
       return;
     }
-    auto* node = ensurePath(key, base);
+    auto* node = ensurePath(key, base, op);
     if (!node) {
       return;
     }
@@ -633,11 +657,12 @@ struct MaterializedDelta::State
       node->children.clear();
       node->hideBase = true;
     }
-    node->target          = record.target;
-    node->flags           = directory ? record.header.flags | VFS_FLAG_DIRECTORY
-                                      : record.header.flags & ~VFS_FLAG_DIRECTORY;
-    node->explicitOverlay = true;
-    tombstones.erase(key);
+    node->tombstoneTarget.clear();
+    node->deletionSequence = 0;
+    node->target           = record.target;
+    node->flags            = directory ? record.header.flags | VFS_FLAG_DIRECTORY
+                                       : record.header.flags & ~VFS_FLAG_DIRECTORY;
+    node->explicitOverlay  = true;
   }
 };
 
@@ -676,7 +701,7 @@ bool MaterializedDelta::replay(const BaseSnapshotView* base)
     ++cursor.sequence;
     if ((cursor.sequence == limit.sequence) != (cursor.end == limit.end))
       return false;
-    state.apply(*record, base);
+    state.apply(*record, base, cursor.sequence);
     state.position.store(cursor.packed(), std::memory_order_release);
   }
   return cursor.end == limit.end;
@@ -810,13 +835,22 @@ MaterializedDelta::listDirectoryChildren(std::wstring_view path,
 std::optional<std::wstring>
 MaterializedDelta::findTombstone(std::wstring_view path) const
 {
-  const auto key = normalizeVfsPathKey(path);
   std::shared_lock lock(m_state->mutex);
-  const auto found = m_state->tombstones.find(key);
-  if (found == m_state->tombstones.end()) {
+  const auto* node = &m_state->root;
+  VfsPathComponents parts(path);
+  for (auto name = parts.next(); !name.empty(); name = parts.next()) {
+    if (node->explicitOverlay && !(node->flags & VFS_FLAG_DIRECTORY)) {
+      return std::nullopt;
+    }
+    node = node->child(name);
+    if (!node) {
+      return std::nullopt;
+    }
+  }
+  if (!node->deletionSequence) {
     return std::nullopt;
   }
-  return found->second;
+  return node->tombstoneTarget;
 }
 
 std::optional<std::wstring>
