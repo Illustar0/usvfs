@@ -25,6 +25,14 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "windows_sane.h"
 #include <ShlObj.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
 #define ALIAS(alias, original)                                                         \
   template <typename... Args>                                                          \
   auto alias(Args&&... args) -> decltype(original(std::forward<Args>(args)...))        \
@@ -522,15 +530,41 @@ struct FileResult
   ULONG attributes;
 };
 
-/**
- * @brief a quick function to find all files in a directory or files following a
- * pattern. This uses NtQueryDirectoryFile api internally so it should be faster than
- * the usual FindFirstFile/FindNextFile pattern
- * @param directoryName name of the directory to search in
- * @param pattern name pattern that needs to match
- * @return the list of files found
- */
+struct DirectoryId
+{
+  uint64_t volumeSerial;
+  std::array<uint8_t, 16> fileId;
+  bool operator==(const DirectoryId&) const = default;
+};
+
+std::optional<DirectoryId> queryDirectoryId(HANDLE directoryHandle) noexcept;
+std::optional<DirectoryId> queryDirectoryId(LPCWSTR win32DirectoryPath) noexcept;
+
+// One stack per depth-first scan. Pair each successful tryEnterChild with leave()
+// so a sibling can traverse a different link to the same directory.
+class ReparseCycleGuard
+{
+public:
+  bool enterRoot(LPCWSTR path);
+  bool tryEnterChild(LPCWSTR childPath, DWORD childAttributes);
+  void leave() noexcept { m_ancestors.pop_back(); }
+
+private:
+  struct Ancestor
+  {
+    std::wstring path;
+    std::optional<DirectoryId> id;
+  };
+  std::vector<Ancestor> m_ancestors;
+};
+
+inline constexpr size_t kDirectoryScanBufferSize = 64 * 1024;
+
+// The caller may reuse the aligned FILE_FULL_DIR_INFORMATION buffer as soon as
+// the call returns. Each result owns its name, including across query batches.
 std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern);
+std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern,
+                                       std::span<std::byte> buffer);
 
 /**
  * @brief create the specified directory including all intermediate

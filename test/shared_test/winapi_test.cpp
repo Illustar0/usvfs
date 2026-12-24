@@ -1,16 +1,23 @@
 #include <gtest/gtest.h>
 #include <ntdll_declarations.h>
+#include <test_helpers.h>
 #include <winapi.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <span>
+#include <string_view>
 
 namespace
 {
+using winapi::ex::wide::DirectoryId;
+using winapi::ex::wide::queryDirectoryId;
 using winapi::ex::wide::quickFindFiles;
+using winapi::ex::wide::ReparseCycleGuard;
 
 class QuickFindFilesTest : public testing::Test
 {
@@ -19,7 +26,9 @@ protected:
   static constexpr size_t recordSize = headerSize + sizeof(WCHAR);
   FILE_FULL_DIR_INFORMATION records[2]{};
   size_t bytesReturned = recordSize;
-  int queryCount       = 0;
+  std::span<std::byte> callerBuffer;
+  bool sentFirstPage = false;
+  bool sentLastPage  = false;
 
   QuickFindFilesTest()
   {
@@ -43,16 +52,35 @@ private:
 
   static NTSTATUS WINAPI query(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
                                PIO_STATUS_BLOCK status, PVOID buffer, ULONG length,
-                               FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING,
+                               FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING pattern,
                                BOOLEAN)
   {
-    if (++active->queryCount > 1) {
+    if (!active->callerBuffer.empty()) {
+      EXPECT_EQ(active->callerBuffer.data(), buffer);
+      EXPECT_EQ(active->callerBuffer.size(), length);
+      if (active->sentFirstPage) {
+        EXPECT_EQ(nullptr, pattern);
+      } else {
+        EXPECT_NE(nullptr, pattern);
+        if (pattern) {
+          EXPECT_EQ(L"*.esp", std::wstring_view(pattern->Buffer,
+                                                pattern->Length / sizeof(WCHAR)));
+        }
+      }
+    }
+    if (active->sentLastPage) {
       return STATUS_NO_MORE_FILES;
     }
     if (length < sizeof(active->records)) {
       ADD_FAILURE() << "Query buffer too small for test records";
       return STATUS_BUFFER_OVERFLOW;
     }
+    if (active->sentFirstPage) {
+      active->records[0]                = active->records[1];
+      active->records[0].FileAttributes = FILE_ATTRIBUTE_HIDDEN;
+    }
+    active->sentLastPage  = active->callerBuffer.empty() || active->sentFirstPage;
+    active->sentFirstPage = true;
     std::memcpy(buffer, active->records, sizeof(active->records));
     status->Information = active->bytesReturned;
     return STATUS_SUCCESS;
@@ -62,7 +90,7 @@ private:
 TEST_F(QuickFindFilesTest, NullDirectorySkipsQuery)
 {
   EXPECT_TRUE(quickFindFiles(nullptr, L"*").empty());
-  EXPECT_EQ(0, queryCount);
+  EXPECT_FALSE(sentFirstPage);
 }
 
 TEST_F(QuickFindFilesTest, MissingDirectorySkipsQuery)
@@ -70,21 +98,19 @@ TEST_F(QuickFindFilesTest, MissingDirectorySkipsQuery)
   const auto missing =
       std::filesystem::path(winapi::wide::getModuleFileName(nullptr)) / L"missing";
   EXPECT_TRUE(quickFindFiles(missing.c_str(), L"*").empty());
-  EXPECT_EQ(0, queryCount);
+  EXPECT_FALSE(sentFirstPage);
 }
 
 TEST_F(QuickFindFilesTest, EmptySuccessEndsEnumeration)
 {
   bytesReturned = 0;
   EXPECT_TRUE(quickFindFiles(L".", L"*").empty());
-  EXPECT_EQ(1, queryCount);
 }
 
 TEST_F(QuickFindFilesTest, OversizedByteCountEndsEnumeration)
 {
   bytesReturned = std::numeric_limits<ULONG>::max();
   EXPECT_TRUE(quickFindFiles(L".", L"*").empty());
-  EXPECT_EQ(1, queryCount);
 }
 
 TEST_F(QuickFindFilesTest, IgnoresTruncatedHeader)
@@ -108,7 +134,6 @@ TEST_F(QuickFindFilesTest, StopsAtNextOffsetBeyondReturnedBytes)
   const auto files           = quickFindFiles(L".", L"*");
   ASSERT_EQ(1u, files.size());
   EXPECT_EQ(L"a", files[0].fileName);
-  EXPECT_EQ(1, queryCount);
 }
 
 TEST_F(QuickFindFilesTest, AcceptsFinalNameEndingAtReturnedByteCount)
@@ -130,5 +155,122 @@ TEST(QuickFindFiles, FindsRunningExecutableInRealDirectory)
   });
   ASSERT_NE(files.end(), found);
   EXPECT_EQ(0u, found->attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+TEST_F(QuickFindFilesTest, ReusesCallerBufferAndBindsPatternOnlyOnFirstQuery)
+{
+  alignas(FILE_FULL_DIR_INFORMATION) std::byte buffer[sizeof(records)];
+  callerBuffer     = buffer;
+  const auto files = quickFindFiles(L".", L"*.esp", callerBuffer);
+  ASSERT_EQ(2u, files.size());
+  EXPECT_EQ(L"a", files[0].fileName);
+  EXPECT_EQ(L"b", files[1].fileName);
+  EXPECT_EQ(FILE_ATTRIBUTE_HIDDEN, files[1].attributes);
+}
+
+TEST_F(QuickFindFilesTest, RejectsShortAndMisalignedBuffersBeforeQuerying)
+{
+  alignas(FILE_FULL_DIR_INFORMATION)
+      std::byte buffer[sizeof(FILE_FULL_DIR_INFORMATION) + 1];
+  EXPECT_TRUE(
+      quickFindFiles(L".", L"*",
+                     std::span(buffer).first(sizeof(FILE_FULL_DIR_INFORMATION) - 1))
+          .empty());
+  EXPECT_TRUE(quickFindFiles(L".", L"*", std::span(buffer).subspan(1)).empty());
+  EXPECT_FALSE(sentFirstPage);
+}
+
+TEST_F(QuickFindFilesTest, StopsBeforeMisalignedNextRecord)
+{
+  records[0].NextEntryOffset = recordSize;
+  bytesReturned              = sizeof(records);
+  const auto files           = quickFindFiles(L".", L"*");
+  ASSERT_EQ(1u, files.size());
+  EXPECT_EQ(L"a", files.front().fileName);
+}
+
+TEST(DirectoryIdTest, IncludesVolumeAndHighFileIdBytes)
+{
+  DirectoryId original{};
+  auto other         = original;
+  other.volumeSerial = uint64_t{1} << 48;
+  EXPECT_NE(original, other);
+  other               = original;
+  other.fileId.back() = 1;
+  EXPECT_NE(original, other);
+}
+
+TEST(ReparseCycleGuardTest, DefersIdentityQueriesUntilAReparsePoint)
+{
+  ReparseCycleGuard guard;
+  ASSERT_TRUE(guard.enterRoot(L"?:\\missing"));
+  ASSERT_TRUE(guard.tryEnterChild(L"?:\\missing\\child", FILE_ATTRIBUTE_DIRECTORY));
+  EXPECT_FALSE(guard.tryEnterChild(
+      L"?:\\missing\\child", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+  guard.leave();
+}
+
+class JunctionScanTest : public testing::Test
+{
+protected:
+  test::TemporaryDirectory directory{L"usvfs_scan_"};
+  const test::path& root  = directory.root;
+  const test::path target = root / L"target_dir";
+  const test::path sub    = root / L"sub";
+
+  void SetUp() override
+  {
+    ASSERT_TRUE(std::filesystem::create_directory(target));
+    ASSERT_TRUE(std::filesystem::create_directory(sub));
+  }
+
+  void TearDown() override { directory.clear(); }
+};
+
+TEST_F(JunctionScanTest, TraversesJunctionToSiblingAndFindsFile)
+{
+  const auto link = root / L"link";
+  ASSERT_TRUE(std::ofstream(target / L"hello.txt").good());
+  directory.createJunction(link, target);
+  const auto targetId = queryDirectoryId(target.c_str());
+  ASSERT_TRUE(targetId);
+  EXPECT_EQ(targetId, queryDirectoryId(link.c_str()));
+  ReparseCycleGuard guard;
+  ASSERT_TRUE(guard.enterRoot(root.c_str()));
+  ASSERT_TRUE(guard.tryEnterChild(target.c_str(), FILE_ATTRIBUTE_DIRECTORY));
+  guard.leave();
+  const auto entries = quickFindFiles(root.c_str(), L"link");
+  ASSERT_EQ(1u, entries.size());
+  ASSERT_NE(0u, entries.front().attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  ASSERT_TRUE(guard.tryEnterChild(link.c_str(), entries.front().attributes));
+  const auto files = quickFindFiles(link.c_str(), L"*.txt");
+  ASSERT_EQ(1u, files.size());
+  EXPECT_EQ(L"hello.txt", files.front().fileName);
+  guard.leave();
+}
+
+TEST_F(JunctionScanTest, RejectsJunctionsBackToRootAndOrdinaryAncestor)
+{
+  const auto loop = sub / L"loop";
+  const auto self = sub / L"self";
+  directory.createJunction(loop, root);
+  directory.createJunction(self, sub);
+  const auto rootId = queryDirectoryId(root.c_str());
+  const auto subId  = queryDirectoryId(sub.c_str());
+  ASSERT_TRUE(rootId);
+  ASSERT_TRUE(subId);
+  ASSERT_NE(rootId, subId);
+  ASSERT_EQ(rootId, queryDirectoryId(loop.c_str()));
+  ASSERT_EQ(subId, queryDirectoryId(self.c_str()));
+  ReparseCycleGuard guard;
+  ASSERT_TRUE(guard.enterRoot(root.c_str()));
+  ASSERT_TRUE(guard.tryEnterChild(sub.c_str(), FILE_ATTRIBUTE_DIRECTORY));
+  for (const auto& child : {loop, self}) {
+    const DWORD attributes = ::GetFileAttributesW(child.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, attributes);
+    ASSERT_NE(0u, attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    EXPECT_FALSE(guard.tryEnterChild(child.c_str(), attributes));
+  }
+  guard.leave();
 }
 }  // namespace

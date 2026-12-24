@@ -27,6 +27,8 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "unicodestring.h"
 
 #include <cstddef>
+#include <limits>
+#include <memory>
 
 namespace winapi::ansi
 {
@@ -386,41 +388,122 @@ std::wstring getSectionName(PVOID addressIn, HANDLE process)
   return std::wstring(L"unknown");
 }
 
+namespace
+{
+  struct CloseDirectoryHandle
+  {
+    void operator()(HANDLE handle) const noexcept { ::CloseHandle(handle); }
+  };
+
+  std::unique_ptr<void, CloseDirectoryHandle> openDirectory(LPCWSTR path,
+                                                            DWORD access) noexcept
+  {
+    if (!path) {
+      return {};
+    }
+    const auto handle = ::CreateFileW(
+        path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    return std::unique_ptr<void, CloseDirectoryHandle>(
+        handle == INVALID_HANDLE_VALUE ? nullptr : handle);
+  }
+}  // namespace
+
+std::optional<DirectoryId> queryDirectoryId(HANDLE directoryHandle) noexcept
+{
+  FILE_ID_INFO info{};
+  if (!directoryHandle || directoryHandle == INVALID_HANDLE_VALUE ||
+      !::GetFileInformationByHandleEx(directoryHandle, FileIdInfo, &info,
+                                      sizeof(info))) {
+    return std::nullopt;
+  }
+  return DirectoryId{info.VolumeSerialNumber, std::to_array(info.FileId.Identifier)};
+}
+
+std::optional<DirectoryId> queryDirectoryId(LPCWSTR win32DirectoryPath) noexcept
+{
+  // Follow the reparse point: the target's identity is what can repeat on this path.
+  const auto directory = openDirectory(win32DirectoryPath, FILE_READ_ATTRIBUTES);
+  return queryDirectoryId(directory.get());
+}
+
+bool ReparseCycleGuard::enterRoot(LPCWSTR path)
+{
+  m_ancestors.clear();
+  if (!path || !*path) {
+    return false;
+  }
+  m_ancestors.push_back({path, std::nullopt});
+  return true;
+}
+
+bool ReparseCycleGuard::tryEnterChild(LPCWSTR childPath, DWORD childAttributes)
+{
+  if (m_ancestors.empty() || !childPath || !*childPath ||
+      childAttributes == INVALID_FILE_ATTRIBUTES ||
+      !(childAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    return false;
+  }
+  std::optional<DirectoryId> childId;
+  if (childAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    childId = queryDirectoryId(childPath);
+    if (!childId) {
+      return false;
+    }
+    // A link can point back to an ordinary directory too. Defer all identity
+    // queries until a link is encountered and skip links we cannot prove safe.
+    for (auto& ancestor : m_ancestors) {
+      if (!ancestor.id) {
+        ancestor.id = queryDirectoryId(ancestor.path.c_str());
+      }
+      if (!ancestor.id || *ancestor.id == *childId) {
+        return false;
+      }
+    }
+  }
+  m_ancestors.push_back({childPath, childId});
+  return true;
+}
+
 std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern)
 {
+  alignas(FILE_FULL_DIR_INFORMATION) std::array<std::byte, kDirectoryScanBufferSize>
+      buffer;
+  return quickFindFiles(directoryName, pattern, buffer);
+}
+
+std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern,
+                                       std::span<std::byte> buffer)
+{
   std::vector<FileResult> result;
-  if (directoryName == nullptr) {
+  if (!pattern || buffer.size() < sizeof(FILE_FULL_DIR_INFORMATION) ||
+      buffer.size() > std::numeric_limits<ULONG>::max() ||
+      reinterpret_cast<uintptr_t>(buffer.data()) % alignof(FILE_FULL_DIR_INFORMATION) !=
+          0) {
     return result;
   }
-
-  static const unsigned int BUFFER_SIZE = 1024;
-
-  HANDLE hdl = CreateFileW(directoryName, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (hdl == INVALID_HANDLE_VALUE) {
+  const auto directory = openDirectory(directoryName, GENERIC_READ);
+  if (!directory) {
     return result;
   }
-
-  ON_BLOCK_EXIT([hdl]() {
-    CloseHandle(hdl);
-  });
-
-  uint8_t buffer[BUFFER_SIZE];
 
   constexpr size_t headerSize = offsetof(FILE_FULL_DIR_INFORMATION, FileName);
+  usvfs::UnicodeString expression(pattern);
+  auto* filter = static_cast<PUNICODE_STRING>(expression);
   while (true) {
     IO_STATUS_BLOCK status{};
-    const auto res = NtQueryDirectoryFile(
-        hdl, nullptr, nullptr, nullptr, &status, buffer, BUFFER_SIZE,
-        FileFullDirectoryInformation, FALSE,
-        static_cast<PUNICODE_STRING>(usvfs::UnicodeString(pattern)), FALSE);
+    const auto res =
+        NtQueryDirectoryFile(directory.get(), nullptr, nullptr, nullptr, &status,
+                             buffer.data(), static_cast<ULONG>(buffer.size()),
+                             FileFullDirectoryInformation, FALSE, filter, FALSE);
+    // The first query binds the search expression to this directory handle.
+    filter = nullptr;
     if (res != STATUS_SUCCESS) {
       break;
     }
 
     const size_t bytesReturned = status.Information;
-    if (bytesReturned == 0 || bytesReturned > sizeof(buffer)) {
+    if (bytesReturned == 0 || bytesReturned > buffer.size()) {
       break;
     }
 
@@ -431,21 +514,20 @@ std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern)
         return result;
       }
       const auto* info =
-          reinterpret_cast<const FILE_FULL_DIR_INFORMATION*>(buffer + offset);
+          reinterpret_cast<const FILE_FULL_DIR_INFORMATION*>(buffer.data() + offset);
       if (info->FileNameLength > remaining - headerSize) {
         return result;
       }
 
-      FileResult file;
-      file.fileName =
-          std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t));
-      file.attributes = info->FileAttributes;
-      result.push_back(file);
+      result.push_back(
+          {std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t)),
+           info->FileAttributes});
 
       if (info->NextEntryOffset == 0) {
         break;
       }
-      if (info->NextEntryOffset > remaining) {
+      if (info->NextEntryOffset > remaining ||
+          info->NextEntryOffset % alignof(FILE_FULL_DIR_INFORMATION) != 0) {
         return result;
       }
       offset += info->NextEntryOffset;
