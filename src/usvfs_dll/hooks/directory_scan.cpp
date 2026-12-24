@@ -827,25 +827,94 @@ private:
   std::vector<std::byte> m_staging;
 };
 
+namespace
+{
+struct DriveEntry
+{
+  std::wstring_view parent;
+  std::wstring_view fileName;
+};
+
+std::optional<DriveEntry> splitDriveEntry(std::wstring_view path) noexcept
+{
+  while (path.size() > 3 && path.back() == L'\\') {
+    path.remove_suffix(1);
+  }
+  if (path.size() <= 3 || path[1] != L':' || path[2] != L'\\' ||
+      !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+      path.find(L'/') != std::wstring_view::npos) {
+    return std::nullopt;
+  }
+
+  size_t lastSlash = 2;
+  for (;;) {
+    const size_t start   = lastSlash + 1;
+    const auto next      = path.find(L'\\', start);
+    const auto component = path.substr(start, next - start);
+    if (component.empty() || component == L"." || component == L"..") {
+      return std::nullopt;
+    }
+    if (next == std::wstring_view::npos) {
+      // The separator in C:\file belongs to the drive root; C: is drive-relative.
+      return DriveEntry{path.substr(0, lastSlash == 2 ? 3 : lastSlash), component};
+    }
+    lastSlash = next;
+  }
+}
+
+struct TransparentWStringHash
+{
+  using is_transparent = void;
+
+  size_t operator()(std::wstring_view text) const noexcept
+  {
+    return std::hash<std::wstring_view>{}(text);
+  }
+};
+
+using TransparentWStringEqual = std::equal_to<>;
+}  // namespace
+
 VirtualEntryReader::VirtualEntryReader(const std::vector<VirtualMatch>& matches)
 {
+  m_entries.reserve(matches.size());
+  // Only the converted path determines grouping. Different spellings can still
+  // share the same directory read, including those handled by Boost below.
   std::unordered_map<std::wstring, size_t> sourceIndexes;
-  for (const VirtualMatch& match : matches) {
-    // the path of a directory mapped with all its content ends with a separator,
-    // which leaves "." as its file name
-    bfs::path fullPath(match.realPath);
-    if (fullPath.filename().wstring() == L".") {
-      fullPath = fullPath.parent_path();
-    }
-    const std::wstring sourcePath = ush::toWin32Path(fullPath.parent_path().wstring());
-    const auto [sourceIndex, isNew] =
-        sourceIndexes.try_emplace(sourcePath, m_sources.size());
+  const auto sourceIndexFor = [&](std::wstring_view parent) {
+    const auto sourcePath     = ush::toWin32Path(parent);
+    const auto [index, isNew] = sourceIndexes.try_emplace(sourcePath, m_sources.size());
     if (isNew) {
       m_sources.emplace_back(sourcePath);
     }
-    std::wstring fileName = fullPath.filename().wstring();
-    m_sources[sourceIndex->second].addFileName(fileName);
-    m_entries.push_back({sourceIndex->second, std::move(fileName), match.virtualName});
+    return index->second;
+  };
+
+  std::unordered_map<std::wstring, size_t, TransparentWStringHash,
+                     TransparentWStringEqual>
+      parentIndexes;
+  for (const VirtualMatch& match : matches) {
+    size_t sourceIndex;
+    std::wstring fileName;
+    if (const auto entry = splitDriveEntry(match.realPath)) {
+      const auto cached = parentIndexes.find(entry->parent);
+      if (cached != parentIndexes.end()) {
+        sourceIndex = cached->second;
+      } else {
+        sourceIndex = sourceIndexFor(entry->parent);
+        parentIndexes.emplace(entry->parent, sourceIndex);
+      }
+      fileName = entry->fileName;
+    } else {
+      bfs::path fullPath(match.realPath);
+      if (fullPath.filename().wstring() == L".") {
+        fullPath = fullPath.parent_path();
+      }
+      sourceIndex = sourceIndexFor(fullPath.parent_path().wstring());
+      fileName    = fullPath.filename().wstring();
+    }
+    m_sources[sourceIndex].addFileName(fileName);
+    m_entries.push_back({sourceIndex, std::move(fileName), match.virtualName});
   }
 
   // The tree compares the names of its nodes folding the ASCII letters, as

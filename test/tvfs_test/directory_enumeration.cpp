@@ -1414,6 +1414,135 @@ HANDLE openHookedDirectory(const std::filesystem::path& path)
 
 }  // namespace
 
+namespace
+{
+class MixedSourceListingTest : public USVFSTest
+{
+protected:
+  test::TemporaryDirectory temporary{L"usvfs_listing_"};
+  const test::path data   = temporary.root / L"data";
+  const test::path source = temporary.root / L"mod.a";
+  std::unique_ptr<usvfs::HookContext> context;
+  std::unique_ptr<void, decltype(&usvfs::hook_NtClose)> directory{nullptr,
+                                                                  usvfs::hook_NtClose};
+  usvfs::UnicodeString pattern{L"entry_*"};
+  alignas(FILE_DIRECTORY_INFORMATION) std::byte buffer[1024]{};
+
+  void SetUp() override
+  {
+    USVFSTest::SetUp();
+    auto params = defaultUsvfsParams();
+    context.reset(usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+    ASSERT_TRUE(context);
+    ASSERT_TRUE(std::filesystem::create_directory(data));
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+  }
+
+  void TearDown() override
+  {
+    directory.reset();
+    context.reset();
+    USVFSTest::TearDown();
+    temporary.clear();
+  }
+
+  NTSTATUS next()
+  {
+    IO_STATUS_BLOCK status{};
+    return usvfs::hook_NtQueryDirectoryFile(
+        directory.get(), nullptr, nullptr, nullptr, &status, buffer, sizeof(buffer),
+        FileDirectoryInformation, TRUE, static_cast<PUNICODE_STRING>(pattern), FALSE);
+  }
+
+  void expectEntry(std::wstring_view name, DWORD attributes, LONGLONG size)
+  {
+    SCOPED_TRACE(name.data());
+    ASSERT_EQ(STATUS_SUCCESS, next());
+    const auto* record = reinterpret_cast<const FILE_DIRECTORY_INFORMATION*>(buffer);
+    EXPECT_EQ(name, std::wstring_view(record->FileName,
+                                      record->FileNameLength / sizeof(WCHAR)));
+    EXPECT_EQ(attributes, record->FileAttributes);
+    EXPECT_EQ(size, record->EndOfFile.QuadPart);
+  }
+};
+
+TEST_F(MixedSourceListingTest, NtQueryDirectoryFileKeepsMixedSourceOrderAndMetadata)
+{
+  const auto deep = temporary.root / std::wstring(150, L'a') / std::wstring(140, L'b');
+  const std::array parents{source, temporary.root / L"mod.b", deep};
+  ASSERT_GT(deep.native().size(), MAX_PATH);
+  ASSERT_TRUE(std::filesystem::create_directory(parents[1]));
+  const test::path extendedRoot = LR"(\\?\)" + temporary.root.native();
+  ASSERT_TRUE(std::filesystem::create_directories(LR"(\\?\)" + deep.native()));
+  std::vector<std::pair<std::wstring, DWORD>> entries;
+  for (size_t index = 0; index < 96; ++index) {
+    const auto suffix = index % 7 == 0 ? L"." : L".part.pex";
+    const auto name   = std::format(L"entry_{:03}{}", index, suffix);
+    const auto physical =
+        parents[index % parents.size()] / std::format(L"script.{:03}{}", index, suffix);
+    const test::path extended = LR"(\\?\)" + physical.native();
+    ASSERT_TRUE((std::ofstream(extended) << std::string(index + 1, 'x')).good());
+    const DWORD attributes = ::GetFileAttributesW(extended.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, attributes);
+    ASSERT_TRUE(context->vfs().addFile((data / name).native(), physical.native()));
+    entries.emplace_back(name, attributes);
+  }
+  directory.reset(openHookedDirectory(data));
+  ASSERT_NE(INVALID_HANDLE_VALUE, directory.get());
+  for (size_t index = 0; index < entries.size(); ++index) {
+    ASSERT_NO_FATAL_FAILURE(
+        expectEntry(entries[index].first, entries[index].second, index + 1));
+  }
+  EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+  directory.reset();
+  std::filesystem::remove_all(extendedRoot);
+}
+
+TEST_F(MixedSourceListingTest, EquivalentParentSpellingsShareTheFirstListing)
+{
+  auto slashes = source.native();
+  std::ranges::replace(slashes, L'\\', L'/');
+  const std::array prefixes{source.native() + L"\\", slashes + L"/",
+                            source.native() + L"\\..\\mod.a\\",
+                            source.native() + L"\\.\\", source.native() + L"\\\\"};
+  std::vector<DWORD> attributes;
+  for (size_t index = 0; index < prefixes.size(); ++index) {
+    const auto leaf = std::format(L"file{}.pex", index);
+    ASSERT_TRUE((std::ofstream(source / leaf) << std::string(index + 1, 'x')).good());
+    attributes.push_back(::GetFileAttributesW((source / leaf).c_str()));
+    ASSERT_TRUE(context->vfs().addFile((data / (L"entry_" + leaf)).native(),
+                                       prefixes[index] + leaf));
+  }
+  directory.reset(openHookedDirectory(data));
+  ASSERT_NE(INVALID_HANDLE_VALUE, directory.get());
+  ASSERT_NO_FATAL_FAILURE(expectEntry(L"entry_file0.pex", attributes.front(), 1));
+  for (size_t index = 1; index < prefixes.size(); ++index) {
+    ASSERT_TRUE(std::filesystem::remove(source / std::format(L"file{}.pex", index)));
+  }
+  for (size_t index = 1; index < prefixes.size(); ++index) {
+    ASSERT_NO_FATAL_FAILURE(expectEntry(std::format(L"entry_file{}.pex", index),
+                                        attributes[index], index + 1));
+  }
+  EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+}
+
+TEST_F(MixedSourceListingTest, DirectoryTargetsKeepAttributesWithTrailingSeparators)
+{
+  const auto nested = source / L"nested.dir";
+  ASSERT_TRUE(std::filesystem::create_directory(nested));
+  const test::path windows = LR"(C:\Windows)";
+  ASSERT_TRUE(context->vfs().addDirectory((data / L"entry_folder").native(),
+                                          nested.native() + L"\\"));
+  ASSERT_TRUE(context->vfs().addDirectory((data / L"entry_root").native(),
+                                          windows.native() + L"\\"));
+  directory.reset(openHookedDirectory(data));
+  ASSERT_NE(INVALID_HANDLE_VALUE, directory.get());
+  expectEntry(L"entry_folder", ::GetFileAttributesW(nested.c_str()), 0);
+  expectEntry(L"entry_root", ::GetFileAttributesW(windows.c_str()), 0);
+  EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+}
+}  // namespace
+
 // ntdll is the reference for the regular entries of a directory without virtual
 // entries: the hook reads them from ntdll and has none to leave out or add
 TEST_F(USVFSTest, NtQueryDirectoryFileListsRegularEntriesLikeNtdll)
