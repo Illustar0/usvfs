@@ -1472,7 +1472,6 @@ TEST_F(MixedSourceListingTest, NtQueryDirectoryFileKeepsMixedSourceOrderAndMetad
   const std::array parents{source, temporary.root / L"mod.b", deep};
   ASSERT_GT(deep.native().size(), MAX_PATH);
   ASSERT_TRUE(std::filesystem::create_directory(parents[1]));
-  const test::path extendedRoot = LR"(\\?\)" + temporary.root.native();
   ASSERT_TRUE(std::filesystem::create_directories(LR"(\\?\)" + deep.native()));
   std::vector<std::pair<std::wstring, DWORD>> entries;
   for (size_t index = 0; index < 96; ++index) {
@@ -1494,8 +1493,6 @@ TEST_F(MixedSourceListingTest, NtQueryDirectoryFileKeepsMixedSourceOrderAndMetad
         expectEntry(entries[index].first, entries[index].second, index + 1));
   }
   EXPECT_EQ(STATUS_NO_MORE_FILES, next());
-  directory.reset();
-  std::filesystem::remove_all(extendedRoot);
 }
 
 TEST_F(MixedSourceListingTest, EquivalentParentSpellingsShareTheFirstListing)

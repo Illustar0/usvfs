@@ -1,3 +1,4 @@
+#include <dos_path.h>
 #include <gtest/gtest.h>
 #include <ntdll_declarations.h>
 #include <test_helpers.h>
@@ -208,6 +209,30 @@ TEST(ReparseCycleGuardTest, DefersIdentityQueriesUntilAReparsePoint)
   EXPECT_FALSE(guard.tryEnterChild(
       L"?:\\missing\\child", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
   guard.leave();
+}
+
+TEST(TemporaryDirectoryTest, ClearRemovesOnlyItsOwnLongTreeWithSamePrefix)
+{
+  test::TemporaryDirectory sibling{L"usvfs_cleanup_"};
+  test::TemporaryDirectory directory{L"usvfs_cleanup_"};
+  ASSERT_NE(sibling.root, directory.root);
+  const auto marker = sibling.root / L"keep.txt";
+  ASSERT_TRUE(std::ofstream(marker).good());
+  directory.createJunction(directory.root / L"link", sibling.root);
+
+  const auto root = usvfs::shared::DosPath::fromFullPath(directory.root.native());
+  ASSERT_TRUE(root);
+  const auto deep = test::path(root->verbatimWin32Path()) / std::wstring(150, L'a') /
+                    std::wstring(140, L'b');
+  ASSERT_TRUE(std::filesystem::create_directories(deep));
+  const auto file = deep / L"entry.";
+  ASSERT_TRUE(std::ofstream(file).good());
+  ASSERT_TRUE(std::filesystem::exists(file));
+
+  directory.clear();
+
+  EXPECT_FALSE(std::filesystem::exists(directory.root));
+  EXPECT_TRUE(std::filesystem::exists(marker));
 }
 
 class JunctionScanTest : public testing::Test

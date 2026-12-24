@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <format>
 
+#include "dos_path.h"
 #include "test_helpers.h"
 #include "winapi.h"
 #include <winioctl.h>
@@ -237,14 +240,27 @@ void recursive_copy_files(const path& src_path, const path& dest_path, bool over
     recursive_copy_files(src_path / r, dest_path / r, overwrite);
 }
 
-TemporaryDirectory::TemporaryDirectory(std::wstring_view prefix)
-    : root(std::filesystem::canonical(std::filesystem::temp_directory_path()) /
-           (std::wstring(prefix) + std::to_wstring(::GetCurrentProcessId())))
+static path createTemporaryDirectory(std::wstring_view prefix)
 {
-  if (!::CreateDirectoryW(root.c_str(), nullptr)) {
-    throw_testWinFuncFailed("CreateDirectoryW");
+  static std::atomic<std::uint64_t> sequence{0};
+  const auto parent =
+      std::filesystem::canonical(std::filesystem::temp_directory_path());
+  const auto processId = ::GetCurrentProcessId();
+  for (;;) {
+    const auto suffix = sequence.fetch_add(1, std::memory_order_relaxed);
+    auto candidate    = parent / std::format(L"{}{}_{}", prefix, processId, suffix);
+    if (::CreateDirectoryW(candidate.c_str(), nullptr)) {
+      return candidate;
+    }
+    if (::GetLastError() != ERROR_ALREADY_EXISTS) {
+      throw_testWinFuncFailed("CreateDirectoryW");
+    }
   }
 }
+
+TemporaryDirectory::TemporaryDirectory(std::wstring_view prefix)
+    : root(createTemporaryDirectory(prefix))
+{}
 
 TemporaryDirectory::~TemporaryDirectory()
 {
@@ -260,13 +276,17 @@ void TemporaryDirectory::clear()
   if (!ownsRoot) {
     return;
   }
+  const auto verbatimPath = [](const path& entry) {
+    const auto dosPath = usvfs::shared::DosPath::fromFullPath(entry.native());
+    return dosPath.value().verbatimWin32Path();
+  };
   while (!junctions.empty()) {
-    if (!::RemoveDirectoryW(junctions.back().c_str())) {
+    if (!::RemoveDirectoryW(verbatimPath(junctions.back()).c_str())) {
       throw_testWinFuncFailed("RemoveDirectoryW");
     }
     junctions.pop_back();
   }
-  std::filesystem::remove_all(root);
+  std::filesystem::remove_all(verbatimPath(root));
   ownsRoot = false;
 }
 
