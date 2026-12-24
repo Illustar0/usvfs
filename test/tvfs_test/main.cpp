@@ -29,11 +29,14 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <climits>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 
 #include <exceptionex.h>
+#include <hooklib.h>
 #include <inject.h>
 #include <stringutils.h>
+#include <ttrampolinepool.h>
 #include <windows_sane.h>
 
 #include <spdlog/sinks/stdout_sinks.h>
@@ -182,6 +185,103 @@ TEST_F(USVFSTestWithReroute, CreateFileHookRedirectsFile)
                                   , nullptr));
 }
 */
+
+namespace
+{
+
+template <auto Replacement>
+class ScopedProbe
+{
+public:
+  using Function                  = decltype(Replacement);
+  inline static Function original = nullptr;
+
+  explicit ScopedProbe(Function target, const char* kernelBaseExport = nullptr)
+  {
+    HookLib::HookError error = HookLib::ERR_NONE;
+    m_hook = HookLib::InstallHook(reinterpret_cast<LPVOID>(target),
+                                  reinterpret_cast<LPVOID>(Replacement), &error);
+    if (m_hook == HookLib::INVALID_HOOK && error == HookLib::ERR_JUMP &&
+        kernelBaseExport) {
+      m_hook =
+          HookLib::InstallHook(::GetModuleHandleW(L"kernelbase.dll"), kernelBaseExport,
+                               reinterpret_cast<LPVOID>(Replacement), &error);
+    }
+    if (m_hook == HookLib::INVALID_HOOK) {
+      throw std::runtime_error(HookLib::GetErrorString(error));
+    }
+    original = reinterpret_cast<Function>(HookLib::GetDetour(m_hook));
+  }
+
+  ScopedProbe(const ScopedProbe&)            = delete;
+  ScopedProbe& operator=(const ScopedProbe&) = delete;
+
+  ~ScopedProbe() { HookLib::RemoveHook(m_hook); }
+
+private:
+  HookLib::HOOKHANDLE m_hook;
+};
+
+thread_local HANDLE lastDiskHandle = nullptr;
+
+// GetFileType can leave the caller's last error intact on success. Force a change
+// after the real disk query so the test exercises the outer hook's error guard.
+DWORD WINAPI getFileTypeClearingLastError(HANDLE file)
+{
+  const DWORD type = ScopedProbe<getFileTypeClearingLastError>::original(file);
+  if (type == FILE_TYPE_DISK) {
+    lastDiskHandle = file;
+    ::SetLastError(ERROR_SUCCESS);
+  }
+  return type;
+}
+
+void expectDiskOpenPreservesLastError(auto openFile)
+{
+  usvfs::UnicodeString name(LR"(\??\C:\np.exe)");
+  OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), nullptr,
+                               static_cast<PUNICODE_STRING>(name)};
+  IO_STATUS_BLOCK status{};
+  HANDLE file = INVALID_HANDLE_VALUE;
+
+  const ScopedProbe<getFileTypeClearingLastError> probe(::GetFileType, "GetFileType");
+
+  lastDiskHandle = nullptr;
+  ::SetLastError(ERROR_MORE_DATA);
+  const NTSTATUS result = openFile(&file, &attributes, &status);
+  const DWORD lastError = ::GetLastError();
+
+  ASSERT_GE(result, 0);
+  ASSERT_NE(INVALID_HANDLE_VALUE, file);
+  ASSERT_NE(nullptr, file);
+  EXPECT_EQ(file, lastDiskHandle);
+  EXPECT_EQ(ERROR_MORE_DATA, lastError);
+  EXPECT_EQ(STATUS_SUCCESS, usvfs::hook_NtClose(file));
+}
+
+}  // namespace
+
+TEST_F(USVFSTestWithReroute, NtOpenFilePreservesLastErrorOnDiskOpen)
+{
+  expectDiskOpenPreservesLastError(
+      [](PHANDLE file, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK status) {
+        return usvfs::hook_NtOpenFile(
+            file, FILE_GENERIC_READ, attributes, status, FILE_SHARE_READ,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+      });
+}
+
+TEST_F(USVFSTestWithReroute, NtCreateFilePreservesLastErrorOnDiskOpen)
+{
+  expectDiskOpenPreservesLastError(
+      [](PHANDLE file, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK status) {
+        constexpr ULONG openDisposition = 1;
+        return usvfs::hook_NtCreateFile(
+            file, FILE_GENERIC_READ, attributes, status, nullptr, FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ, openDisposition,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+      });
+}
 
 TEST_F(USVFSTest, GetFileAttributesHookReportsCorrectErrorOnMissingFile)
 {
@@ -1169,6 +1269,8 @@ int main(int argc, char** argv)
   // test binary, not those called in the dll
   auto logger = spdlog::stdout_logger_mt("usvfs");
   logger->set_level(spdlog::level::warn);
+  spdlog::stdout_logger_mt("hooks")->set_level(spdlog::level::warn);
+  HookLib::TrampolinePool::initialize();
   testing::InitGoogleTest(&argc, argv);
   int res = RUN_ALL_TESTS();
 

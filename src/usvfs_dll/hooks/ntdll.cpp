@@ -538,8 +538,6 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 {
   using namespace usvfs;
 
-  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
-
   NTSTATUS res = STATUS_NO_SUCH_FILE;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
@@ -603,6 +601,8 @@ NTSTATUS WINAPI usvfs::hook_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAc
                                        PIO_STATUS_BLOCK IoStatusBlock,
                                        ULONG ShareAccess, ULONG OpenOptions)
 {
+  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
+
   if (isInternalDirectoryIo()) {
     return ::NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                         ShareAccess, OpenOptions);
@@ -629,8 +629,6 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   using namespace usvfs;
 
   NTSTATUS res = STATUS_NO_SUCH_FILE;
-
-  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
 
   HOOK_START_GROUP(MutExHookGroup::OPEN_FILE)
   if (!callContext.active()) {
@@ -771,6 +769,8 @@ NTSTATUS WINAPI usvfs::hook_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK Desired
                                          ULONG CreateDisposition, ULONG CreateOptions,
                                          PVOID EaBuffer, ULONG EaLength)
 {
+  PreserveGetLastError ntFunctionsDoNotChangeGetLastError;
+
   NTSTATUS res = ntdll_mess_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes,
                                          IoStatusBlock, AllocationSize, FileAttributes,
                                          ShareAccess, CreateDisposition, CreateOptions,

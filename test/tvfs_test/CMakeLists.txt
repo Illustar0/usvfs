@@ -5,7 +5,7 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(tvfs_test main.cpp connection.cpp directory_enumeration.cpp handle_registry.cpp
                          hook_call_context.cpp process_exit.cpp recursive_shared_lock.cpp)
 usvfs_set_test_properties(tvfs_test)
-target_link_libraries(tvfs_test PRIVATE test_utils usvfs_helper GTest::gtest GTest::gmock GTest::gtest_main)
+target_link_libraries(tvfs_test PRIVATE test_utils thooklib usvfs_helper GTest::gtest GTest::gmock GTest::gtest_main)
 usvfs_target_link_usvfs(tvfs_test)
 
 add_executable(usvfs_exit_child exit_child.cpp segment_heap.manifest)
