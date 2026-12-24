@@ -346,6 +346,22 @@ std::optional<BaseSnapshot> BaseSnapshot::compile(const StagingTree& staging,
   std::wstring pool(1, L'\0');
   std::vector<uint32_t> children;
   std::vector<BaseNode> nodes(2);
+  // Keys borrow the immutable staging strings. Pool reallocations only change
+  // addresses, so store offsets for exact, case-sensitive prefix matches.
+  std::unordered_map<std::wstring_view, uint32_t> parentOffsets;
+  const auto appendTarget = [&](std::wstring_view target, BaseNode& node) {
+    if (!target.empty() && isSeparator(target.back())) {
+      const auto [parent, inserted] =
+          parentOffsets.try_emplace(target, static_cast<uint32_t>(pool.size()));
+      if (!inserted) {
+        node.targetCharOffset = parent->second;
+        node.targetCharLen    = static_cast<uint16_t>(target.size());
+        return true;
+      }
+    }
+    return appendString(pool, target, node.targetCharOffset, node.targetCharLen);
+  };
+
   // Assign parents before their children so the nearest target is already known.
   std::vector<const StagingNode*> pending{nullptr, &staging.m_root};
   for (uint32_t id = 1; id < pending.size(); ++id) {
@@ -367,7 +383,7 @@ std::optional<BaseSnapshot> BaseSnapshot::compile(const StagingTree& staging,
       target.remove_suffix(source.name.size());
       record.targetUsesName = 1;
     }
-    if (!appendString(pool, target, record.targetCharOffset, record.targetCharLen)) {
+    if (!appendTarget(target, record)) {
       return std::nullopt;
     }
     record.flags                 = source.flags;

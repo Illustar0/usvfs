@@ -316,6 +316,31 @@ TEST(VfsTreeBaseTest, PreservesTargetSpellingForMatchingRenamedAndCaseDistinctFi
             snapshot->resolveCreateTarget(L"Folder/new"));
 }
 
+TEST(VfsTreeBaseTest, PreservesParentSpellingAcrossUnrelatedVirtualDirectories)
+{
+  StagingTree tree;
+  const std::wstring prefix = LR"(D:\Mods\Ä\)";
+  ASSERT_TRUE(tree.addDirectory(L"Data", prefix, VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(tree.addFile(L"Data/a", prefix + L"a"));
+  ASSERT_TRUE(tree.addFile(L"Other/b", prefix + L"b"));
+  ASSERT_TRUE(tree.addFile(L"Data/c", LR"(D:\mods\Ä\c)"));
+  ASSERT_TRUE(tree.addFile(L"Data/d", LR"(D:\Mods\Ä/d)"));
+  ASSERT_TRUE(tree.addFile(L"Data/alias", prefix + L"real"));
+  const auto snapshot = BaseSnapshot::compile(tree, nullptr, 1);
+  ASSERT_TRUE(snapshot);
+  const auto directory = snapshot->nodeAt(snapshot->findNodeId(L"Data"));
+  ASSERT_TRUE(directory);
+  EXPECT_EQ(prefix, directory->target.copy());
+  for (const auto path : {L"Data/a", L"Other/b", L"Data/c", L"Data/d", L"Data/alias"}) {
+    SCOPED_TRACE(path);
+    const auto file = snapshot->nodeAt(snapshot->findNodeId(path));
+    ASSERT_TRUE(file);
+    const auto& target = tree.findNode(path)->target;
+    EXPECT_EQ(target, file->target.copy());
+  }
+  EXPECT_EQ(prefix + L"new", snapshot->resolveCreateTarget(L"Data/new"));
+}
+
 TEST(VfsTreeBaseTest, ChecksFullTargetLengthBeforeSplittingOffFileName)
 {
   StagingTree tree;
