@@ -1,0 +1,199 @@
+// Userspace Virtual Filesystem
+//
+// Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+//
+// This file is part of usvfs.
+//
+// usvfs is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// usvfs is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with usvfs. If not, see <http://www.gnu.org/licenses/>.
+
+#include "tvfs_test.h"
+#include <algorithm>
+#include <fstream>
+#include <hookcontext.h>
+#include <hooks/kernel32.h>
+#include <test_helpers.h>
+#include <unicodestring.h>
+#include <vector>
+
+namespace
+{
+class NtCreateFileTest : public USVFSTest
+{
+protected:
+  test::TemporaryDirectory temporary{L"usvfs_create_"};
+  const test::path data = temporary.root / L"data";
+  const test::path mod  = temporary.root / L"mod";
+  std::unique_ptr<usvfs::HookContext> context;
+  std::unique_ptr<void, decltype(&usvfs::hook_NtClose)> opened{nullptr,
+                                                               usvfs::hook_NtClose};
+
+  void SetUp() override
+  {
+    USVFSTest::SetUp();
+    auto params = defaultUsvfsParams();
+    context.reset(usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
+    ASSERT_TRUE(context);
+    ASSERT_TRUE(std::filesystem::create_directory(data));
+    ASSERT_TRUE(std::filesystem::create_directory(mod));
+  }
+
+  void TearDown() override
+  {
+    opened.reset();
+    context.reset();
+    USVFSTest::TearDown();
+    temporary.clear();
+  }
+
+  static constexpr ULONG fileOpen   = 1;
+  static constexpr ULONG fileOpenIf = 3;
+
+  NTSTATUS open(const std::wstring& ntPath, ULONG disposition = fileOpen,
+                ULONG type = FILE_NON_DIRECTORY_FILE)
+  {
+    opened.reset();
+    usvfs::UnicodeString name(ntPath);
+    OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                                 static_cast<PUNICODE_STRING>(name),
+                                 OBJ_CASE_INSENSITIVE};
+    IO_STATUS_BLOCK status{};
+    HANDLE handle            = nullptr;
+    const ACCESS_MASK access = disposition == fileOpenIf
+                                   ? FILE_GENERIC_READ | FILE_GENERIC_WRITE
+                                   : FILE_GENERIC_READ;
+    const auto result        = usvfs::hook_NtCreateFile(
+        &handle, access, &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
+        type | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+    if (result >= 0) {
+      opened.reset(handle);
+    }
+    return result;
+  }
+
+  void expectContents(std::string_view expected)
+  {
+    ASSERT_TRUE(opened);
+    char buffer[64]{};
+    DWORD read = 0;
+    ASSERT_TRUE(::ReadFile(opened.get(), buffer, sizeof(buffer), &read, nullptr));
+    EXPECT_EQ(expected, std::string_view(buffer, read));
+  }
+
+  void expectDirectory(const test::path& path,
+                       const std::vector<std::wstring>& expected)
+  {
+    ASSERT_EQ(STATUS_SUCCESS,
+              open(LR"(\??\)" + path.native(), fileOpen, FILE_DIRECTORY_FILE));
+    std::vector<std::wstring> names;
+    alignas(FILE_DIRECTORY_INFORMATION) std::byte buffer[1024];
+    IO_STATUS_BLOCK status{};
+    for (;;) {
+      const auto result = usvfs::hook_NtQueryDirectoryFile(
+          opened.get(), nullptr, nullptr, nullptr, &status, buffer, sizeof(buffer),
+          FileDirectoryInformation, TRUE, nullptr, FALSE);
+      if (result == STATUS_NO_MORE_FILES) {
+        break;
+      }
+      ASSERT_EQ(STATUS_SUCCESS, result);
+      const auto* record = reinterpret_cast<const FILE_DIRECTORY_INFORMATION*>(buffer);
+      std::wstring name(record->FileName, record->FileNameLength / sizeof(WCHAR));
+      if (name != L"." && name != L"..") {
+        names.push_back(std::move(name));
+      }
+    }
+    std::ranges::sort(names);
+    EXPECT_EQ(expected, names);
+  }
+};
+
+TEST_F(NtCreateFileTest, ReadsUnmappedPhysicalFile)
+{
+  const auto path = data / L"physical.ini";
+  ASSERT_TRUE((std::ofstream(path) << "physical").good());
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\)" + path.native()));
+  expectContents("physical");
+}
+
+TEST_F(NtCreateFileTest, OpenExistingRejectsMissingFile)
+{
+  const auto path = data / L"missing.ini";
+  EXPECT_LT(open(LR"(\??\)" + path.native()), 0);
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(NtCreateFileTest, DriveAndLocalAdministrativeShareReadTheMappedFile)
+{
+  const auto mapped = (data / L"virtual.ini").wstring();
+  const auto target = mod / L"plugin.ini";
+  ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+  ASSERT_TRUE(context->vfs().addFile(mapped, target.native()));
+  const auto unc =
+      LR"(\??\UNC\LOCALHOST\)" + std::wstring{mapped[0], L'$'} + mapped.substr(2);
+  for (const auto& path : {LR"(\??\)" + mapped, unc}) {
+    SCOPED_TRACE(path);
+    ASSERT_EQ(STATUS_SUCCESS, open(path));
+    expectContents("mapped");
+  }
+}
+
+TEST_F(NtCreateFileTest, DeletedMappingHidesPhysicalNamesake)
+{
+  const auto path   = data / L"deleted.ini";
+  const auto target = mod / L"deleted.ini";
+  ASSERT_TRUE((std::ofstream(path) << "physical").good());
+  ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+  ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(path.c_str()));
+  ASSERT_TRUE(std::filesystem::exists(path));
+  EXPECT_LT(open(LR"(\??\)" + path.native()), 0);
+}
+
+TEST_F(NtCreateFileTest, OpenIfWritesToCreateTargetAndOpenExistingReadsItBack)
+{
+  const auto path   = data / L"created.ini";
+  const auto ntPath = LR"(\??\)" + path.native();
+  ASSERT_TRUE(context->vfs().addDirectory(data.native(), mod.native() + L"\\",
+                                          usvfs::shared::VFS_FLAG_CREATETARGET));
+  ASSERT_EQ(STATUS_SUCCESS, open(ntPath, fileOpenIf));
+  DWORD written = 0;
+  ASSERT_TRUE(::WriteFile(opened.get(), "new", 3, &written, nullptr));
+  ASSERT_EQ(3u, written);
+  opened.reset();
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(std::filesystem::exists(mod / L"created.ini"));
+  ASSERT_EQ(STATUS_SUCCESS, open(ntPath));
+  expectContents("new");
+}
+
+TEST_F(NtCreateFileTest, ListsPhysicalAndMappedChildrenTogether)
+{
+  ASSERT_TRUE(std::ofstream(data / L"disk.txt").good());
+  ASSERT_TRUE(std::ofstream(mod / L"mod.txt").good());
+  ASSERT_TRUE(context->vfs().addDirectory(data.native(), mod.native() + L"\\"));
+  ASSERT_TRUE(context->vfs().addFile((data / L"mod.txt").native(),
+                                     (mod / L"mod.txt").native()));
+  expectDirectory(data, {L"disk.txt", L"mod.txt"});
+}
+
+TEST_F(NtCreateFileTest, ListsChildrenOfPureVirtualDirectory)
+{
+  const auto path = data / L"virtual";
+  ASSERT_TRUE(std::ofstream(mod / L"mod.txt").good());
+  ASSERT_TRUE(context->vfs().addDirectory(path.native(), mod.native() + L"\\"));
+  ASSERT_TRUE(context->vfs().addFile((path / L"mod.txt").native(),
+                                     (mod / L"mod.txt").native()));
+  expectDirectory(path, {L"mod.txt"});
+}
+}  // namespace

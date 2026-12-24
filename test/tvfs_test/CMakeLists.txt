@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(tvfs_test main.cpp connection.cpp directory_enumeration.cpp handle_registry.cpp
-                         virtual_links.cpp
+                         virtual_links.cpp nt_create_file.cpp
                          hook_call_context.cpp process_exit.cpp recursive_shared_lock.cpp)
 usvfs_set_test_properties(tvfs_test)
 target_link_libraries(tvfs_test PRIVATE test_utils thooklib usvfs_helper GTest::gtest GTest::gmock GTest::gtest_main)

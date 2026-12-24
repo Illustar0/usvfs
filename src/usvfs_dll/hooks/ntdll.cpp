@@ -682,7 +682,8 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   // only a path in the DOS device namespace may be one the redirection tree holds; the
   // Win32 functions the rerouter calls would take any other, such as a device's
   // "\Device\..." or a name relative to an untracked handle, for a path on the drive
-  if (!ush::DosPath::fromNt(std::wstring_view(inPathW, inPath.size()))) {
+  const auto dosPath = ush::DosPath::fromNt(std::wstring_view(inPathW, inPath.size()));
+  if (!dosPath) {
     return ::NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                           AllocationSize, FileAttributes, ShareAccess,
                           CreateDisposition, CreateOptions, EaBuffer, EaLength);
@@ -727,7 +728,8 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
   CreateRerouter rerouter;
   if (rerouter.rerouteCreate(
           READ_CONTEXT(), callContext, inPathW, convertedDisposition, convertedAccess,
-          (LPSECURITY_ATTRIBUTES)ObjectAttributes->SecurityDescriptor)) {
+          (LPSECURITY_ATTRIBUTES)ObjectAttributes->SecurityDescriptor,
+          (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0, dosPath)) {
     switch (convertedDisposition) {
     case CREATE_NEW:
       CreateDisposition = FILE_CREATE;

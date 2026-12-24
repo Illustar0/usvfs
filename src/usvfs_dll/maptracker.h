@@ -191,6 +191,7 @@ class RerouteW
   bool m_HasFileName{false};
   bool m_PathCreated{false};
   bool m_NewReroute{false};
+  bool m_MappedDirectory{false};
 
 public:
   RerouteW() = default;
@@ -218,6 +219,8 @@ public:
   bool wasRerouted() const { return m_ReroutedPath.has_value(); }
 
   bool newReroute() const { return m_NewReroute; }
+
+  bool mappedDirectory() const noexcept { return m_MappedDirectory; }
 
   // the key the redirection tree files the caller's path under, once create() or
   // createNew() resolved it
@@ -431,6 +434,19 @@ public:
     return result;
   }
 
+  static RerouteW createFromNtDosPath(const HookContext::ConstPtr& context,
+                                      const HookCallContext& callContext,
+                                      const wchar_t* inPath,
+                                      const shared::DosPath& ntDosPath)
+  {
+    RerouteW result(inPath);
+    if (!interestingPath(inPath) || !callContext.active()) {
+      return result;
+    }
+    result.applyMapping(context->vfs(), localDrivePath(ntDosPath), false);
+    return result;
+  }
+
   static RerouteW createFromResolved(const HookContext::ConstPtr& context,
                                      const HookCallContext& callContext,
                                      const wchar_t* inPath,
@@ -567,6 +583,7 @@ private:
                node && !(node->flags & shared::VFS_FLAG_DUMMY) &&
                !node->target.empty()) {
       rerouteTo(node->target);
+      m_MappedDirectory = wasRerouted() && (node->flags & shared::VFS_FLAG_DIRECTORY);
     }
   }
 
@@ -587,11 +604,33 @@ private:
 class CreateRerouter
 {
 public:
-  bool rerouteCreate(const HookContext::ConstPtr& context,
-                     const HookCallContext& callContext, LPCWSTR lpFileName,
-                     DWORD& dwCreationDisposition, DWORD dwDesiredAccess,
-                     LPSECURITY_ATTRIBUTES lpSecurityAttributes)
+  bool rerouteCreate(
+      const HookContext::ConstPtr& context, const HookCallContext& callContext,
+      LPCWSTR lpFileName, DWORD& dwCreationDisposition, DWORD dwDesiredAccess,
+      LPSECURITY_ATTRIBUTES lpSecurityAttributes, bool nonDirectoryFile = false,
+      const std::optional<shared::DosPath>& resolvedNtPath = std::nullopt)
   {
+    if (dwCreationDisposition == OPEN_EXISTING) {
+      // Probe disk attributes only when a directory mapping may share a physical
+      // counterpart, a tombstone hides a deleted entry, or the caller allows
+      // opening a directory on a rerouted path.
+      m_reroute = resolvedNtPath
+                      ? RerouteW::createFromNtDosPath(context, callContext, lpFileName,
+                                                      *resolvedNtPath)
+                      : RerouteW::create(context, callContext, lpFileName);
+      if (!m_reroute.wasRerouted() ||
+          (!m_reroute.newReroute() && !m_reroute.mappedDirectory() &&
+           nonDirectoryFile)) {
+        return true;
+      }
+      const DWORD virtAttr = GetFileAttributesW(lpFileName);
+      m_isDir =
+          virtAttr != INVALID_FILE_ATTRIBUTES && (virtAttr & FILE_ATTRIBUTE_DIRECTORY);
+      if (m_isDir && pathIsDirectory(lpFileName)) {
+        m_reroute = RerouteW::noReroute(lpFileName);
+      }
+      return true;
+    }
     enum class Open
     {
       existing,
