@@ -178,6 +178,91 @@ TEST_F(NtCreateFileTest, NameQueriesReportTheDeviceRelativeUncPath)
   }
 }
 
+class LocalAdminShareTest : public NtCreateFileTest,
+                            public testing::WithParamInterface<const wchar_t*>
+{
+protected:
+  static constexpr std::string_view contents = "mapped";
+  const test::path target                    = mod / L"plugin.ini";
+  DWORD expectedAttributes{};
+  const std::wstring relative =
+      std::wstring(L"\\") + GetParam() + LR"(\X$\data\virtual.ini)";
+  const std::wstring ntPath = LR"(\??\UNC)" + relative;
+  usvfs::UnicodeString name{ntPath};
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                               static_cast<PUNICODE_STRING>(name),
+                               OBJ_CASE_INSENSITIVE};
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(NtCreateFileTest::SetUp());
+    ASSERT_TRUE((std::ofstream(target) << contents).good());
+    expectedAttributes = ::GetFileAttributesW(target.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, expectedAttributes);
+    ASSERT_TRUE(context->vfs().addFile(LR"(X:\data\virtual.ini)", target.native()));
+  }
+};
+
+TEST_P(LocalAdminShareTest, NtOpenFileReadsTheDriveMapping)
+{
+  HANDLE file = nullptr;
+  IO_STATUS_BLOCK status{};
+  const auto result =
+      usvfs::hook_NtOpenFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_EQ(STATUS_SUCCESS, result);
+  opened.reset(file);
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  ASSERT_NO_FATAL_FAILURE(expectContents(contents));
+}
+
+TEST_P(LocalAdminShareTest, NtQueryAttributesFileReportsMappedAttributes)
+{
+  FILE_BASIC_INFORMATION basic{};
+  ASSERT_EQ(STATUS_SUCCESS, usvfs::hook_NtQueryAttributesFile(&attributes, &basic));
+  EXPECT_EQ(expectedAttributes, basic.FileAttributes);
+}
+
+TEST_P(LocalAdminShareTest, NtQueryFullAttributesFileReportsMappedMetadata)
+{
+  FILE_NETWORK_OPEN_INFORMATION full{};
+  ASSERT_EQ(STATUS_SUCCESS, usvfs::hook_NtQueryFullAttributesFile(&attributes, &full));
+  EXPECT_EQ(expectedAttributes, full.FileAttributes);
+  EXPECT_EQ(static_cast<LONGLONG>(contents.size()), full.EndOfFile.QuadPart);
+}
+
+TEST_P(LocalAdminShareTest, NtQueryInformationByNameReportsMappedMetadata)
+{
+  constexpr auto fileStatInformation = static_cast<FILE_INFORMATION_CLASS>(68);
+  FILE_STAT_INFORMATION stat{};
+  IO_STATUS_BLOCK status{};
+  ASSERT_EQ(STATUS_SUCCESS,
+            usvfs::hook_NtQueryInformationByName(&attributes, &status, &stat,
+                                                 sizeof(stat), fileStatInformation));
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  EXPECT_EQ(expectedAttributes, stat.FileAttributes);
+  EXPECT_EQ(static_cast<LONGLONG>(contents.size()), stat.EndOfFile.QuadPart);
+}
+
+TEST_P(LocalAdminShareTest, FileNameInformationKeepsTheVirtualShareName)
+{
+  ASSERT_EQ(STATUS_SUCCESS, open(ntPath));
+  ASSERT_TRUE(opened);
+  alignas(FILE_NAME_INFORMATION) std::byte buffer[1024]{};
+  IO_STATUS_BLOCK status{};
+  const auto result = usvfs::hook_NtQueryInformationFile(
+      opened.get(), &status, buffer, sizeof(buffer), FileNameInformation);
+  ASSERT_EQ(STATUS_SUCCESS, result);
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  const auto* info = reinterpret_cast<const FILE_NAME_INFORMATION*>(buffer);
+  ASSERT_EQ(relative.size() * sizeof(WCHAR), info->FileNameLength);
+  EXPECT_EQ(relative, std::wstring_view(info->FileName, relative.size()));
+}
+
+INSTANTIATE_TEST_SUITE_P(Loopback, LocalAdminShareTest,
+                         testing::Values(L"localhost", L"127.0.0.1"));
+
 TEST_F(NtCreateFileTest, DeletedMappingHidesPhysicalNamesake)
 {
   const auto path   = data / L"deleted.ini";

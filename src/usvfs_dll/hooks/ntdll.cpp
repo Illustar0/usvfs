@@ -99,7 +99,7 @@ RedirectionInfo applyReroute(const usvfs::HookContext::ConstPtr& context,
     return {inPath, false};
   }
 
-  const auto node = context->vfs().findNode(usvfs::treeKeyOf(*path));
+  const auto node = context->vfs().findNode(usvfs::treeKeyOf(path->localDrivePath()));
   if (!node || (node->flags & ush::VFS_FLAG_DUMMY) || node->target.empty()) {
     return {inPath, false};
   }
