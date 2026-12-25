@@ -807,10 +807,30 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommand
                                      LPSTARTUPINFOW lpStartupInfo,
                                      LPPROCESS_INFORMATION lpProcessInformation)
 {
+  if (context == nullptr || lpStartupInfo == nullptr ||
+      lpProcessInformation == nullptr) {
+    ::SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  bool blacklisted;
+  std::wstring dllPath;
+  usvfsParameters callParameters;
+  try {
+    blacklisted = context->executableBlacklisted(lpApplicationName, lpCommandLine);
+    if (!blacklisted) {
+      dllPath        = context->dllPath();
+      callParameters = context->callParameters();
+    }
+  } catch (const std::exception& e) {
+    spdlog::get("usvfs")->error("failed to prepare process: {}", e.what());
+    logExtInfo(e, LogLevel::Error);
+    ::SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
   BOOL susp   = dwCreationFlags & CREATE_SUSPENDED;
   DWORD flags = dwCreationFlags | CREATE_SUSPENDED;
-
-  BOOL blacklisted = context->executableBlacklisted(lpApplicationName, lpCommandLine);
 
   BOOL res = CreateProcessW(lpApplicationName, lpCommandLine, lpProcessAttributes,
                             lpThreadAttributes, bInheritHandles, flags, lpEnvironment,
@@ -822,15 +842,15 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommand
   }
 
   if (!blacklisted) {
-    std::wstring applicationDirPath = winapi::wide::getModuleFileName(dllModule);
-    boost::filesystem::path p(applicationDirPath);
     try {
-      usvfs::injectProcess(p.parent_path().wstring(), context->callParameters(),
-                           *lpProcessInformation);
+      usvfs::injectProcess(dllPath, callParameters, *lpProcessInformation);
     } catch (const std::exception& e) {
+      ::TerminateProcess(lpProcessInformation->hProcess, 1);
+      ::CloseHandle(lpProcessInformation->hProcess);
+      ::CloseHandle(lpProcessInformation->hThread);
+      *lpProcessInformation = {};
       spdlog::get("usvfs")->error("failed to inject: {}", e.what());
       logExtInfo(e, LogLevel::Error);
-      ::TerminateProcess(lpProcessInformation->hProcess, 1);
       ::SetLastError(ERROR_INVALID_PARAMETER);
       return FALSE;
     }

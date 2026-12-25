@@ -1,9 +1,162 @@
 #include "pch.h"
 
+#include <bit>
+#include <cstring>
 #include <exceptionex.h>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <test_helpers.h>
 #include <usvfs.h>
+
+namespace
+{
+enum class MissingProcessInput
+{
+  Connection,
+  StartupInfo,
+  ProcessInformation
+};
+
+class InvalidProcessCreation : public testing::TestWithParam<MissingProcessInput>
+{
+protected:
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{};
+  LPSTARTUPINFOW startupInfo               = &startup;
+  LPPROCESS_INFORMATION processInformation = &child;
+
+  void SetUp() override
+  {
+    usvfsInitLogging(false);
+    if (GetParam() == MissingProcessInput::Connection) {
+      usvfsDisconnectVFS();
+      return;
+    }
+    std::unique_ptr<usvfsParameters, decltype(&usvfsFreeParameters)> params(
+        usvfsCreateParameters(), &usvfsFreeParameters);
+    ASSERT_TRUE(params);
+    const auto instance =
+        std::format("usvfs_invalid_spawn_{}", ::GetCurrentProcessId());
+    usvfsSetInstanceName(params.get(), instance.c_str());
+    ASSERT_TRUE(usvfsCreateVFS(params.get()));
+    if (GetParam() == MissingProcessInput::StartupInfo) {
+      startupInfo = nullptr;
+    } else {
+      processInformation = nullptr;
+    }
+  }
+
+  void TearDown() override { usvfsDisconnectVFS(); }
+};
+
+TEST_P(InvalidProcessCreation, RejectsMissingInput)
+{
+  const auto exe =
+      test::path_of_test_bin(test::platform_dependant_executable("usvfs_exit_child"));
+  ASSERT_TRUE(std::filesystem::is_regular_file(exe));
+  auto command = std::format(L"\"{}\"", exe.wstring());
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result =
+      usvfsCreateProcessHooked(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                               nullptr, nullptr, startupInfo, processInformation);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+}
+
+INSTANTIATE_TEST_SUITE_P(Exports, InvalidProcessCreation,
+                         testing::Values(MissingProcessInput::Connection,
+                                         MissingProcessInput::StartupInfo,
+                                         MissingProcessInput::ProcessInformation),
+                         [](const testing::TestParamInfo<MissingProcessInput>& info) {
+                           switch (info.param) {
+                           case MissingProcessInput::Connection:
+                             return "DisconnectedVfs";
+                           case MissingProcessInput::StartupInfo:
+                             return "NullStartupInfo";
+                           case MissingProcessInput::ProcessInformation:
+                             return "NullProcessInformation";
+                           }
+                           return "Unknown";
+                         });
+
+template <class Function>
+Function loadExport(HMODULE module, Function, const char* name,
+                    const char* x86Name = nullptr)
+{
+  const auto symbol = sizeof(void*) == 4 && x86Name ? x86Name : name;
+  return std::bit_cast<Function>(::GetProcAddress(module, symbol));
+}
+
+TEST(ProcessCreation, MissingInjectionDllClosesChildHandlesAndClearsProcessInformation)
+{
+  test::TemporaryDirectory temporary{L"usvfs_spawn_"};
+  const auto dllName  = test::platform_dependant_executable("usvfs", "dll");
+  const auto isolated = temporary.root / L"isolated_usvfs.dll";
+  ASSERT_TRUE(std::filesystem::copy_file(test::path_of_usvfs_lib(dllName), isolated));
+  ASSERT_FALSE(std::filesystem::exists(temporary.root / dllName));
+  test::ScopedLoadLibrary library(isolated.c_str());
+  ASSERT_NE(nullptr, static_cast<HMODULE>(library));
+  const auto createParams =
+      loadExport(library, &usvfsCreateParameters, "usvfsCreateParameters");
+  const auto freeParams =
+      loadExport(library, &usvfsFreeParameters, "usvfsFreeParameters");
+  const auto setInstance =
+      loadExport(library, &usvfsSetInstanceName, "usvfsSetInstanceName");
+  const auto initLogging =
+      loadExport(library, &usvfsInitLogging, "usvfsInitLogging", "_usvfsInitLogging@4");
+  const auto createVfs =
+      loadExport(library, &usvfsCreateVFS, "usvfsCreateVFS", "_usvfsCreateVFS@4");
+  const auto disconnect = loadExport(library, &usvfsDisconnectVFS, "usvfsDisconnectVFS",
+                                     "_usvfsDisconnectVFS@0");
+  const auto createProcess =
+      loadExport(library, &usvfsCreateProcessHooked, "usvfsCreateProcessHooked",
+                 "_usvfsCreateProcessHooked@40");
+  ASSERT_TRUE(createParams && freeParams && setInstance && initLogging && createVfs &&
+              disconnect && createProcess);
+
+  initLogging(true);
+  std::unique_ptr<usvfsParameters, decltype(&usvfsFreeParameters)> params(
+      createParams(), freeParams);
+  ASSERT_TRUE(params);
+  const auto instance = temporary.root.filename().string();
+  setInstance(params.get(), instance.c_str());
+  const auto exe =
+      test::path_of_test_bin(test::platform_dependant_executable("usvfs_exit_child"));
+  ASSERT_TRUE(std::filesystem::is_regular_file(exe));
+  auto command = std::format(L"\"{}\"", exe.wstring());
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION child{INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 1, 2};
+  ASSERT_TRUE(createVfs(params.get()));
+  PROCESS_INFORMATION expected{};
+  std::memset(&child, 0x5a, sizeof(child));
+  const auto sentinel = child;
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = createProcess(exe.c_str(), command.data(), nullptr, nullptr,
+                                    FALSE, 0, nullptr, nullptr, &startup, &child);
+  const DWORD error = ::GetLastError();
+  disconnect();
+  DWORD afterDisconnect = 0;
+  ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &afterDisconnect));
+  ASSERT_TRUE(createVfs(params.get()));
+  disconnect();
+  DWORD controlDisconnect = 0;
+  ASSERT_TRUE(::GetProcessHandleCount(::GetCurrentProcess(), &controlDisconnect));
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  EXPECT_EQ(expected.hProcess, child.hProcess);
+  EXPECT_EQ(expected.hThread, child.hThread);
+  EXPECT_EQ(expected.dwProcessId, child.dwProcessId);
+  EXPECT_EQ(expected.dwThreadId, child.dwThreadId);
+  EXPECT_NE(sentinel.hProcess, child.hProcess);
+  EXPECT_NE(sentinel.hThread, child.hThread);
+  EXPECT_EQ(afterDisconnect, controlDisconnect);
+}
+}  // namespace
 
 class ProcessExit : public testing::TestWithParam<bool>
 {};
