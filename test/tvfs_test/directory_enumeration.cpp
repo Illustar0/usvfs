@@ -41,9 +41,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileHonorsFileNameLength)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  usvfs::RedirectionTreeContainer& tree = ctx->redirectionTable();
-
-  tree.addFile(L"C:\\np.exe", usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\np.exe", REAL_FILEW));
 
   HANDLE hdl =
       hooked_NtOpenFile(L"C:\\", FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -114,8 +112,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileRestartClosesReopenedHandle)
   // a mapped entry makes the scan open the directory into a handle of its own
   const std::filesystem::path directory = test::path_of_test_temp(L"restart_reopened");
   std::filesystem::create_directories(directory);
-  ctx->redirectionTable().addFile((directory / L"usvfs_virtual.txt").c_str(),
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(
+      ctx->vfs().addFile((directory / L"usvfs_virtual.txt").native(), REAL_FILEW));
   HANDLE hdl = hooked_NtOpenFile(directory.c_str(), FILE_GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
@@ -172,12 +170,11 @@ TEST_F(USVFSTest, NtQueryDirectoryFileSerializesConcurrentQueries)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  usvfs::RedirectionTreeContainer& tree = ctx->redirectionTable();
 
   // virtual entries make each call long enough for the threads to overlap
   for (int file = 0; file < 64; ++file) {
-    tree.addFile((L"C:\\usvfs_concurrent_" + std::to_wstring(file) + L".txt").c_str(),
-                 usvfs::RedirectionDataLocal(REAL_FILEA));
+    ASSERT_TRUE(ctx->vfs().addFile(
+        L"C:\\usvfs_concurrent_" + std::to_wstring(file) + L".txt", REAL_FILEW));
   }
 
   const auto openRoot = [] {
@@ -362,10 +359,10 @@ std::vector<CompletionRecord> recordNotifiedListing(NtQueryDirectoryFile_type qu
 
 // The virtual entries make the listing reach the virtual phase, which completes
 // the queries itself.
-void addVirtualEntries(usvfs::RedirectionTreeContainer& tree)
+void addVirtualEntries(usvfs::shared::VfsNamespace& vfs)
 {
-  tree.addFile(L"C:\\usvfs_notified_a.txt", usvfs::RedirectionDataLocal(REAL_FILEA));
-  tree.addFile(L"C:\\usvfs_notified_b.txt", usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(vfs.addFile(L"C:\\usvfs_notified_a.txt", REAL_FILEW));
+  ASSERT_TRUE(vfs.addFile(L"C:\\usvfs_notified_b.txt", REAL_FILEW));
 }
 
 HANDLE openRootDirectory(bool isSynchronous)
@@ -429,7 +426,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileSignalsEventOnSynchronousHandle)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
   expectNativeCompletions(true, CompletionNotification::Event);
 }
 
@@ -438,7 +435,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileSignalsEventOnAsynchronousHandle)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
   expectNativeCompletions(false, CompletionNotification::Event);
 }
 
@@ -447,7 +444,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileQueuesApcOnAsynchronousHandle)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
   expectNativeCompletions(false, CompletionNotification::Apc);
 }
 
@@ -456,7 +453,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFilePostsCompletionPackets)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
   expectNativeCompletions(false, CompletionNotification::CompletionPort);
 }
 
@@ -512,7 +509,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileLeavesStatusBlockWhenNothingMatches)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
   usvfs::UnicodeString pattern(L"usvfs_no_such_file_*");
 
   // a query moves its handle through the directory, so ntdll and the hook each
@@ -540,7 +537,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileReportsNoBytesPastTheLastEntry)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
 
   HANDLE nativeHandle = openRootDirectory(true);
   HANDLE hookedHandle = openRootDirectory(true);
@@ -654,7 +651,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileRejectsUndersizedBuffersLikeNtdll)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
 
   // every length up to past the largest minimum, 0x80; whether a small buffer that
   // ntdll accepts lists the virtual entries is up to how the hook fills it
@@ -703,7 +700,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileRejectsNullPointersLikeNtdll)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
 
   for (const auto& [nullPointer, name] :
        {std::pair{NullPointer::Buffer, "buffer"},
@@ -732,7 +729,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileRejectsMisalignedBuffersLikeNtdll)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  addVirtualEntries(ctx->redirectionTable());
+  addVirtualEntries(ctx->vfs());
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     for (const bool isEx : {false, true}) {
@@ -1784,8 +1781,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileEndsWithTheLastRegularEntryLikeNtdll)
   for (const std::filesystem::path& directory : directories) {
     for (const std::wstring& name : listWithFindFirstFile(directory)) {
       if (name != L"." && name != L"..") {
-        ctx->redirectionTable().addFile((directory / name).c_str(),
-                                        usvfs::RedirectionDataLocal(REAL_FILEA));
+        ASSERT_TRUE(ctx->vfs().addFile((directory / name).native(), REAL_FILEW));
       }
     }
   }
@@ -1861,8 +1857,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsAVirtualEntryLikeNtdllListsItsFile)
   auto params                              = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile((L"C:\\" + std::wstring(VIRTUAL_NAME)).c_str(),
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\" + std::wstring(VIRTUAL_NAME), REAL_FILEW));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     SCOPED_TRACE(std::format("class {}", static_cast<int>(informationClass)));
@@ -1911,10 +1906,9 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsVirtualEntriesWithoutShortNames)
       test::path_of_test_temp(L"virtual_short_names");
   std::filesystem::remove_all(directory);
   std::filesystem::create_directories(directory);
-  ctx->redirectionTable().addDirectory(
-      (directory / VIRTUAL_NAME).c_str(),
-      usvfs::RedirectionDataLocal((sourceParent / SOURCE_NAME).string() + "\\"),
-      usvfs::shared::FLAG_DIRECTORY, false);
+  ASSERT_TRUE(ctx->vfs().addDirectory((directory / VIRTUAL_NAME).native(),
+                                      (sourceParent / SOURCE_NAME).native() + L"\\",
+                                      usvfs::shared::VFS_FLAG_DIRECTORY, false));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     const DirectoryRecordLayout layout =
@@ -1968,9 +1962,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsAVirtualEntryThatFitsWhereItsFileWoul
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile(
-      (L"C:\\" + std::wstring(VIRTUAL_NAME)).c_str(),
-      usvfs::RedirectionDataLocal((directory / FILE_NAME).string()));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\" + std::wstring(VIRTUAL_NAME),
+                                 (directory / FILE_NAME).native()));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     SCOPED_TRACE(std::format("class {}", static_cast<int>(informationClass)));
@@ -2076,8 +2069,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileCutsAVirtualEntryThatDoesNotFitLikeNtdll)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile((L"C:\\" + std::wstring(VIRTUAL_NAME)).c_str(),
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\" + std::wstring(VIRTUAL_NAME), REAL_FILEW));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     const DirectoryRecordLayout layout =
@@ -2139,8 +2131,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsPastAVirtualPartialRecordLikeNtdll)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile((L"C:\\" + std::wstring(VIRTUAL_NAME)).c_str(),
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\" + std::wstring(VIRTUAL_NAME), REAL_FILEW));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     SCOPED_TRACE(std::format("class {}", static_cast<int>(informationClass)));
@@ -2286,8 +2277,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsEntriesOfSeveralSourcesLikeNtdll)
       std::ofstream(source / sourceName);
       std::ofstream(namesakeDirectory / name);
     }
-    ctx->redirectionTable().addFile((virtualDirectory / name).c_str(),
-                                    usvfs::RedirectionDataLocal(linkTarget.string()));
+    ASSERT_TRUE(
+        ctx->vfs().addFile((virtualDirectory / name).native(), linkTarget.native()));
   }
   // a directory with one file, which two entries map under the name in another case,
   // and a directory whose one mapped file does not exist
@@ -2298,13 +2289,11 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsEntriesOfSeveralSourcesLikeNtdll)
   std::ofstream(singleSource / L"single.txt");
   for (const std::wstring_view name : {L"usvfs_entry_12.txt", L"usvfs_entry_13.txt"}) {
     std::ofstream(namesakeDirectory / name);
-    ctx->redirectionTable().addFile(
-        (virtualDirectory / name).c_str(),
-        usvfs::RedirectionDataLocal((singleSource / L"SINGLE.TXT").string()));
+    ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / name).native(),
+                                   (singleSource / L"SINGLE.TXT").native()));
   }
-  ctx->redirectionTable().addFile(
-      (virtualDirectory / L"usvfs_entry_14.txt").c_str(),
-      usvfs::RedirectionDataLocal((missingSource / L"missing.txt").string()));
+  ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / L"usvfs_entry_14.txt").native(),
+                                 (missingSource / L"missing.txt").native()));
 
   for (const FILE_INFORMATION_CLASS informationClass : DIRECTORY_INFORMATION_CLASSES) {
     const DirectoryRecordLayout layout =
@@ -2499,12 +2488,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileMatchesVirtualEntriesLikeNtdll)
       GTEST_SKIP() << "the volume keeps 8.3 names, which virtual entries lack";
     }
     std::ofstream{sourceFile};
-    // in UTF-8, as usvfsVirtualLinkFile adds it: a wide path would go through the
-    // locale of the Boost.Filesystem of this executable, which is not UTF-8
-    ctx->redirectionTable().addFile(
-        usvfs::shared::string_cast<std::string>(
-            (virtualDirectory / names[index]).wstring(), usvfs::shared::CodePage::UTF8),
-        usvfs::RedirectionDataLocal(sourceFile.string()));
+    ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / names[index]).native(),
+                                   sourceFile.native()));
   }
 
   const std::wstring_view patterns[] = {
@@ -2550,8 +2535,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFilePassesAFailedRegularReadOnLikeNtdll)
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   const std::vector<std::filesystem::path> directories = nativeListingDirectories();
   for (const std::filesystem::path& directory : directories) {
-    ctx->redirectionTable().addFile((directory / L"usvfs_virtual.txt").c_str(),
-                                    usvfs::RedirectionDataLocal(REAL_FILEA));
+    ASSERT_TRUE(
+        ctx->vfs().addFile((directory / L"usvfs_virtual.txt").native(), REAL_FILEW));
   }
 
   for (const std::filesystem::path& directory : directories) {
@@ -2714,9 +2699,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileRestartsWithTheLatchedPatternLikeNtdll)
   for (const std::wstring_view name : {L"a_virtual.txt", L"b_virtual.txt"}) {
     std::ofstream{namesakeDirectory / name};
     std::ofstream{sourceDirectory / name};
-    ctx->redirectionTable().addFile(
-        (virtualDirectory / name).c_str(),
-        usvfs::RedirectionDataLocal((sourceDirectory / name).string()));
+    ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / name).native(),
+                                   (sourceDirectory / name).native()));
   }
 
   // the patterns of the first query and of the restarts after it, std::nullopt for a
@@ -2828,9 +2812,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileExHandlesQueryFlagsLikeNtdll)
   std::ofstream{virtualDirectory / L"a_regular.txt"};
   std::ofstream{namesakeDirectory / L"a_virtual.txt"};
   std::ofstream{sourceDirectory / L"a_virtual.txt"};
-  ctx->redirectionTable().addFile(
-      (virtualDirectory / L"a_virtual.txt").c_str(),
-      usvfs::RedirectionDataLocal((sourceDirectory / L"a_virtual.txt").string()));
+  ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / L"a_virtual.txt").native(),
+                                 (sourceDirectory / L"a_virtual.txt").native()));
 
   const auto nativeQuery = reinterpret_cast<NtQueryDirectoryFileEx_type>(
       ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFileEx"));
@@ -2930,14 +2913,13 @@ TEST_F(USVFSTest,
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   std::ofstream{namesakeDirectory / L"a_regular.txt"};
   std::ofstream{virtualDirectory / L"a_regular.txt"};
-  ctx->redirectionTable().addDirectory(
-      virtualDirectory.c_str(), usvfs::RedirectionDataLocal(sourceDirectory.string()));
+  ASSERT_TRUE(
+      ctx->vfs().addDirectory(virtualDirectory.native(), sourceDirectory.native()));
   for (const std::wstring_view name : {L"a_virtual.txt", L"shadowed.txt"}) {
     std::ofstream{namesakeDirectory / name};
     std::ofstream{sourceDirectory / name};
-    ctx->redirectionTable().addFile(
-        (virtualDirectory / name).c_str(),
-        usvfs::RedirectionDataLocal((sourceDirectory / name).string()));
+    ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / name).native(),
+                                   (sourceDirectory / name).native()));
   }
   // shadowed by the virtual entry of the same name, so listed once
   std::ofstream{virtualDirectory / L"shadowed.txt"};
@@ -2990,8 +2972,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsUnlinkedTreeDirectoriesLikeNtdll)
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   for (const std::wstring_view name : {L"usvfs_on_disk", L"usvfs_tree_only"}) {
-    ctx->redirectionTable().addDirectory((directory / name).c_str(),
-                                         usvfs::RedirectionDataLocal(""));
+    ASSERT_TRUE(ctx->vfs().addDirectory((directory / name).native(), L""));
   }
   // a query moves its handle through the directory, so ntdll and the hook each list
   // through a handle of their own
@@ -3039,7 +3020,7 @@ struct ModdedDirectory
 // ".git". These stay in the mod directories, which the open hook reroutes the
 // directories of the game directory to, as does "x", a file the mod gains after the
 // mapping. "sub" and "sub\deep" are in the mods only.
-ModdedDirectory mapModsWithSkippedEntries(usvfs::RedirectionTreeContainer& tree,
+ModdedDirectory mapModsWithSkippedEntries(usvfs::shared::VfsNamespace& vfs,
                                           const std::filesystem::path& root)
 {
   std::filesystem::remove_all(root);
@@ -3063,13 +3044,12 @@ ModdedDirectory mapModsWithSkippedEntries(usvfs::RedirectionTreeContainer& tree,
 
   const auto linkDirectory = [&](const std::filesystem::path& source,
                                  const std::filesystem::path& destination) {
-    tree.addDirectory(destination.c_str(),
-                      usvfs::RedirectionDataLocal(source.string() + "\\"),
-                      usvfs::shared::FLAG_DIRECTORY, false);
+    vfs.addDirectory(destination.native(), source.native() + L"\\",
+                     usvfs::shared::VFS_FLAG_DIRECTORY, false);
   };
   const auto linkFile = [&](const std::filesystem::path& source,
                             const std::filesystem::path& destination) {
-    tree.addFile(destination.c_str(), usvfs::RedirectionDataLocal(source.string()));
+    ASSERT_TRUE(vfs.addFile(destination.native(), source.native()));
   };
   for (const std::filesystem::path& mod : {modA, modB}) {
     linkDirectory(mod, modded.data);
@@ -3204,7 +3184,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsPurelyVirtualDirectoriesLikeNtdll)
   {
     SCOPED_TRACE("nothing on disk");
     const ModdedDirectory modded =
-        mapModsWithSkippedEntries(ctx->redirectionTable(), root / L"nothing");
+        mapModsWithSkippedEntries(ctx->vfs(), root / L"nothing");
     expectListedLikeNamesake(modded.data / L"sub", modded.namesakes / L"sub");
     expectListedLikeNamesake(modded.data / L"sub" / L"deep",
                              modded.namesakes / L"sub" / L"deep");
@@ -3212,7 +3192,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsPurelyVirtualDirectoriesLikeNtdll)
   {
     SCOPED_TRACE("a file on disk");
     const ModdedDirectory modded =
-        mapModsWithSkippedEntries(ctx->redirectionTable(), root / L"file");
+        mapModsWithSkippedEntries(ctx->vfs(), root / L"file");
     std::ofstream(modded.data / L"sub");
     expectListedLikeNamesake(modded.data / L"sub", modded.namesakes / L"sub");
     expectListedLikeNamesake(modded.data / L"sub" / L"deep",
@@ -3221,7 +3201,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsPurelyVirtualDirectoriesLikeNtdll)
   {
     SCOPED_TRACE("a directory pending deletion on disk");
     const ModdedDirectory modded =
-        mapModsWithSkippedEntries(ctx->redirectionTable(), root / L"pending");
+        mapModsWithSkippedEntries(ctx->vfs(), root / L"pending");
     std::filesystem::create_directory(modded.data / L"sub");
     const HANDLE deleter =
         ::CreateFileW((modded.data / L"sub").c_str(), DELETE,
@@ -3428,7 +3408,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileLetsAListedDirectoryBeRenamedLikeNtdll)
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   const ModdedDirectory modded = mapModsWithSkippedEntries(
-      ctx->redirectionTable(), test::path_of_test_temp(L"physical_renamed"));
+      ctx->vfs(), test::path_of_test_temp(L"physical_renamed"));
   putSubOnDisk(modded);
 
   const RenamedListing expected = listRenamingAfterTheFirstQuery(
@@ -3450,7 +3430,7 @@ TEST_F(USVFSTest, NtCloseReleasesTheDirectoryOfAnUnfinishedListingLikeNtdll)
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   const ModdedDirectory modded = mapModsWithSkippedEntries(
-      ctx->redirectionTable(), test::path_of_test_temp(L"physical_closed"));
+      ctx->vfs(), test::path_of_test_temp(L"physical_closed"));
   putSubOnDisk(modded);
 
   const ClosedListingAftermath expected =
@@ -3473,8 +3453,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsAPhysicalDirectoryHeldForDeletionLike
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  const ModdedDirectory modded = mapModsWithSkippedEntries(
-      ctx->redirectionTable(), test::path_of_test_temp(L"physical_held"));
+  const ModdedDirectory modded =
+      mapModsWithSkippedEntries(ctx->vfs(), test::path_of_test_temp(L"physical_held"));
   putSubOnDisk(modded);
   const HANDLE holder =
       ::CreateFileW((modded.data / L"sub").c_str(), DELETE, SHARE_ALL, nullptr,
@@ -3507,7 +3487,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsAPhysicalDirectoryItCannotOpenLikeNtd
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   const ModdedDirectory modded = mapModsWithSkippedEntries(
-      ctx->redirectionTable(), test::path_of_test_temp(L"physical_denied"));
+      ctx->vfs(), test::path_of_test_temp(L"physical_denied"));
   putSubOnDisk(modded);
   const std::filesystem::path directory = modded.data / L"sub";
 
@@ -3643,8 +3623,6 @@ TEST_F(USVFSTest, NtQueryDirectoryFileFoldsNamesLikeNtdll)
                                    std::format(L"usvfs_{}.txt", DESERET_CAPITAL)}) {
     std::ofstream(virtualDirectory / name);
   }
-  // The tree folds ASCII only, so it holds both entries of each pair. It orders the
-  // rest of the names bytewise in UTF-8, so "Ä" (C3 84) comes before "ä" (C3 A4).
   std::vector<std::wstring> virtualNames = {
       L"usvfs_ÄRGER.txt",
       std::format(L"usvfs_{}.txt", DESERET_SMALL),
@@ -3677,11 +3655,8 @@ TEST_F(USVFSTest, NtQueryDirectoryFileFoldsNamesLikeNtdll)
     const std::filesystem::path sourceFile =
         sourceDirectory / std::format(L"source_{}.txt", index);
     std::ofstream{sourceFile};
-    ctx->redirectionTable().addFile(
-        usvfs::shared::string_cast<std::string>(
-            (virtualDirectory / virtualNames[index]).wstring(),
-            usvfs::shared::CodePage::UTF8),
-        usvfs::RedirectionDataLocal(sourceFile.string()));
+    ASSERT_TRUE(ctx->vfs().addFile((virtualDirectory / virtualNames[index]).native(),
+                                   sourceFile.native()));
   }
 
   // every name, and the pair that differs in the case of U+00E4 alone, so that no name
@@ -3777,12 +3752,10 @@ TEST_F(USVFSTest, NtQueryDirectoryFileListsTheMappingsOfAReplacingContext)
   std::ofstream(mod / L"old.txt");
   std::ofstream(mod / L"new.txt");
   const auto mapIntoData = [&](usvfs::HookContext& context, const wchar_t* fileName) {
-    context.redirectionTable().addDirectory(
-        data.c_str(), usvfs::RedirectionDataLocal(mod.string() + "\\"),
-        usvfs::shared::FLAG_DIRECTORY, false);
-    context.redirectionTable().addFile(
-        (data / fileName).c_str(),
-        usvfs::RedirectionDataLocal((mod / fileName).string()));
+    ASSERT_TRUE(context.vfs().addDirectory(data.native(), mod.native() + L"\\",
+                                           usvfs::shared::VFS_FLAG_DIRECTORY, false));
+    ASSERT_TRUE(
+        context.vfs().addFile((data / fileName).native(), (mod / fileName).native()));
   };
 
   auto params = defaultUsvfsParams();

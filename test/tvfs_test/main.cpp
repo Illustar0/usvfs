@@ -89,10 +89,7 @@ public:
 
     auto params = defaultUsvfsParams();
     m_Context.reset(usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-    usvfs::RedirectionTreeContainer& tree = m_Context->redirectionTable();
-    tree.addFile(
-        ush::string_cast<std::string>(VIRTUAL_FILEW, ush::CodePage::UTF8).c_str(),
-        usvfs::RedirectionDataLocal(REAL_FILEA));
+    ASSERT_TRUE(m_Context->vfs().addFile(VIRTUAL_FILEW, REAL_FILEW));
   }
 
   void TearDown()
@@ -425,11 +422,7 @@ TEST_F(USVFSTest, GetFileAttributesHookRedirectsFile)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  usvfs::RedirectionTreeContainer& tree = ctx->redirectionTable();
-
-  tree.addFile(
-      ush::string_cast<std::string>(VIRTUAL_FILEW, ush::CodePage::UTF8).c_str(),
-      usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(VIRTUAL_FILEW, REAL_FILEW));
 
   ASSERT_EQ(::GetFileAttributesW(REAL_FILEW),
             usvfs::hook_GetFileAttributesW(VIRTUAL_FILEW));
@@ -707,9 +700,7 @@ TEST_F(USVFSTest, NtQueryObjectVirtualFile)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  usvfs::RedirectionTreeContainer& tree = ctx->redirectionTable();
-
-  tree.addFile(L"C:\\np.exe", usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(L"C:\\np.exe", REAL_FILEW));
 
   HANDLE hdl = hooked_NtOpenFile(L"C:\\np.exe", FILE_GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -875,8 +866,7 @@ TEST_F(USVFSTest, NtQueryObjectVirtualFileBelowVirtualDirectory)
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
   const std::wstring virtualFile =
       existingDirectory + LR"(\tvfs_virtual_dir\virtual.ini)";
-  context->redirectionTable().addFile(virtualFile,
-                                      usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(context->vfs().addFile(virtualFile, REAL_FILEW));
   const HANDLE file =
       hooked_NtOpenFile(virtualFile.c_str(), FILE_GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_NON_DIRECTORY_FILE);
@@ -920,8 +910,7 @@ TEST_F(USVFSTest, GetFileAttributesHookRedirectsShortNamePath)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile(ALIASED_DIR_FILEW,
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(ALIASED_DIR_FILEW, REAL_FILEW));
 
   const std::wstring shortFile = shortDirectory + L"\\" + ALIASED_DIR_FILE_NAMEW;
   ASSERT_EQ(::GetFileAttributesW(REAL_FILEW),
@@ -938,8 +927,7 @@ TEST_F(USVFSTest, NtOpenFileHookRedirectsShortNamePath)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile(ALIASED_DIR_FILEW,
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(ALIASED_DIR_FILEW, REAL_FILEW));
 
   const std::wstring shortFile = shortDirectory + L"\\" + ALIASED_DIR_FILE_NAMEW;
   HANDLE hdl = hooked_NtOpenFile(shortFile.c_str(), FILE_GENERIC_READ,
@@ -960,8 +948,7 @@ TEST_F(USVFSTest, NtQueryDirectoryFileFindsVirtualFileThroughShortNamePath)
   auto params = defaultUsvfsParams();
   std::unique_ptr<usvfs::HookContext> ctx(
       usvfsCreateHookContext(*params, ::GetModuleHandle(nullptr)));
-  ctx->redirectionTable().addFile(ALIASED_DIR_FILEW,
-                                  usvfs::RedirectionDataLocal(REAL_FILEA));
+  ASSERT_TRUE(ctx->vfs().addFile(ALIASED_DIR_FILEW, REAL_FILEW));
 
   HANDLE hdl = hooked_NtOpenFile(shortDirectory.c_str(), FILE_GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1034,11 +1021,6 @@ void removeTree(const std::wstring& path)
   ::RemoveDirectoryW(extendedLengthPath(path).c_str());
 }
 
-std::string toUtf8(const std::wstring& path)
-{
-  return ush::string_cast<std::string>(path, ush::CodePage::UTF8);
-}
-
 bool findsName(HANDLE find, WIN32_FIND_DATAW& data, std::wstring_view name)
 {
   if (find == INVALID_HANDLE_VALUE) {
@@ -1097,7 +1079,6 @@ protected:
   std::wstring longFile() const { return m_longDir + L"\\real.ini"; }
 
   ush::VfsNamespace& vfs() { return m_context->vfs(); }
-  usvfs::RedirectionTreeContainer& tree() { return m_context->redirectionTable(); }
 
   std::wstring m_root;
   // more than MAX_PATH characters long
@@ -1227,8 +1208,7 @@ TEST_F(USVFSLongPathTest, FindFirstFileExHookFindsNoFileLeftOutOfTree)
 {
   // the directory maps the long one, whose file the redirection tree leaves out, as the
   // skip lists of usvfsVirtualLinkDirectoryStatic do
-  tree().addDirectory(dataDir(), usvfs::RedirectionDataLocal(toUtf8(m_longDir) + "\\"),
-                      usvfs::shared::FLAG_DIRECTORY);
+  ASSERT_TRUE(vfs().addDirectory(dataDir(), m_longDir + L"\\"));
   WIN32_FIND_DATAW data;
 
   const HANDLE find =
@@ -1267,7 +1247,7 @@ TEST_F(USVFSLongPathTest, HooksTakeVolumeGuidPath)
 TEST_F(USVFSLongPathTest, GetFileAttributesHookFollowsLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
 
   EXPECT_EQ(::GetFileAttributesW(extendedLengthPath(longFile()).c_str()),
             usvfs::hook_GetFileAttributesW(virtualFile.c_str()));
@@ -1276,7 +1256,7 @@ TEST_F(USVFSLongPathTest, GetFileAttributesHookFollowsLongReroute)
 TEST_F(USVFSLongPathTest, GetFileAttributesExHookFollowsLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
   WIN32_FILE_ATTRIBUTE_DATA data{};
 
   ASSERT_TRUE(usvfs::hook_GetFileAttributesExW(virtualFile.c_str(),
@@ -1538,7 +1518,7 @@ TEST_F(USVFSLongPathTest, NtHooksPreserveRootRelativeObjectAttributes)
 TEST_F(USVFSLongPathTest, NtCreateFileHookOpensLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
   usvfs::UnicodeString name(LR"(\??\)" + virtualFile);
   OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), nullptr,
                                static_cast<PUNICODE_STRING>(name)};
@@ -1558,7 +1538,7 @@ TEST_F(USVFSLongPathTest, NtCreateFileHookOpensLongReroute)
 TEST_F(USVFSLongPathTest, GetPrivateProfileStringHookFollowsLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
   wchar_t value[16]{};
 
   usvfs::hook_GetPrivateProfileStringW(L"section", L"key", L"", value, 16,
@@ -1570,7 +1550,7 @@ TEST_F(USVFSLongPathTest, GetPrivateProfileStringHookFollowsLongReroute)
 TEST_F(USVFSLongPathTest, CopyFileExHookFollowsLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\virtual.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
   const std::wstring copy = dataDir() + L"\\copy.ini";
 
   ASSERT_TRUE(usvfs::hook_CopyFileExW(virtualFile.c_str(), copy.c_str(), nullptr,
@@ -1584,7 +1564,7 @@ TEST_F(USVFSLongPathTest, CopyFileExHookFollowsLongReroute)
 TEST_F(USVFSLongPathTest, DeleteFileHookFollowsLongReroute)
 {
   const std::wstring virtualFile = dataDir() + L"\\deleted.ini";
-  tree().addFile(virtualFile, usvfs::RedirectionDataLocal(toUtf8(longFile())));
+  ASSERT_TRUE(vfs().addFile(virtualFile, longFile()));
 
   ASSERT_TRUE(usvfs::hook_DeleteFileW(virtualFile.c_str()))
       << "last error=" << ::GetLastError();
@@ -1645,8 +1625,8 @@ TEST_F(USVFSLongPathTest, LastFileDeletionRemovesFakeDirectoryAcrossCaseChanges)
 
 TEST_F(USVFSLongPathTest, CreateDirectoryHookCreatesInLongCreateTarget)
 {
-  tree().addDirectory(dataDir(), usvfs::RedirectionDataLocal(toUtf8(m_longDir) + "\\"),
-                      usvfs::shared::FLAG_CREATETARGET);
+  ASSERT_TRUE(
+      vfs().addDirectory(dataDir(), m_longDir + L"\\", ush::VFS_FLAG_CREATETARGET));
 
   ASSERT_TRUE(usvfs::hook_CreateDirectoryW((dataDir() + L"\\created").c_str(), nullptr))
       << "last error=" << ::GetLastError();
