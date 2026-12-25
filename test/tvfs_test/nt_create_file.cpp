@@ -18,6 +18,7 @@
 // along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include "tvfs_test.h"
+#include <aclapi.h>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -662,6 +663,76 @@ TEST_F(NtCreateFileTest, FileOverwriteWithWriteDataTruncatesOnlyTheMappedFile)
   };
   expectFile(target, "new");
   expectFile(path, "physical");
+  const auto node = context->vfs().findNode(path.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(target.native(), node->target);
+  EXPECT_EQ(0, node->flags);
+}
+
+TEST_F(NtCreateFileTest, FileCreateAppliesSecurityDescriptorOnlyToTargetFile)
+{
+  const auto overwrite = temporary.root / L"overwrite";
+  const auto sub       = data / L"sub";
+  const auto mapped    = mod / L"sub";
+  const auto path      = sub / L"created.ini";
+  const auto parent    = overwrite / L"sub";
+  const auto target    = parent / L"created.ini";
+  ASSERT_TRUE(std::filesystem::create_directory(overwrite));
+  ASSERT_TRUE(std::filesystem::create_directory(mapped));
+  ASSERT_TRUE(context->vfs().addDirectory(data.native(), overwrite.native() + L"\\",
+                                          usvfs::shared::VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(context->vfs().addDirectory(sub.native(), mapped.native() + L"\\"));
+
+  const auto readSecurity = [](const test::path& object) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    EXPECT_EQ(ERROR_SUCCESS,
+              ::GetNamedSecurityInfoW(object.c_str(), SE_FILE_OBJECT,
+                                      OWNER_SECURITY_INFORMATION |
+                                          GROUP_SECURITY_INFORMATION |
+                                          DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, nullptr, nullptr, &descriptor));
+    return std::unique_ptr<void, decltype(&::LocalFree)>(descriptor, ::LocalFree);
+  };
+  const auto security = readSecurity(mapped);
+  ASSERT_TRUE(security);
+  ASSERT_TRUE(::SetSecurityDescriptorControl(security.get(), SE_DACL_PROTECTED,
+                                             SE_DACL_PROTECTED));
+  usvfs::UnicodeString name(LR"(\??\)" + path.native());
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                               static_cast<PUNICODE_STRING>(name),
+                               OBJ_CASE_INSENSITIVE};
+  attributes.SecurityDescriptor = security.get();
+  IO_STATUS_BLOCK status{};
+  HANDLE file = nullptr;
+
+  const auto result = usvfs::hook_NtCreateFile(
+      &file, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &attributes, &status, nullptr,
+      FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      fileCreate, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+
+  ASSERT_EQ(STATUS_SUCCESS, result);
+  opened.reset(file);
+  ASSERT_TRUE(opened);
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  EXPECT_TRUE(std::filesystem::is_empty(data));
+  EXPECT_TRUE(std::filesystem::is_empty(mapped));
+  EXPECT_TRUE(std::filesystem::is_directory(parent));
+  EXPECT_TRUE(std::filesystem::is_regular_file(target));
+  EXPECT_EQ(0u, std::filesystem::file_size(target));
+  const auto expectDaclProtection = [&](const test::path& object, bool isProtected) {
+    const auto descriptor = readSecurity(object);
+    ASSERT_TRUE(descriptor);
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision = 0;
+    ASSERT_TRUE(::GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
+    EXPECT_EQ(isProtected, (control & SE_DACL_PROTECTED) != 0);
+  };
+  expectDaclProtection(parent, false);
+  expectDaclProtection(target, true);
+  const auto directory = context->vfs().findNode(sub.native());
+  ASSERT_TRUE(directory);
+  EXPECT_EQ(mapped.native() + L"\\", directory->target);
+  EXPECT_EQ(usvfs::shared::VFS_FLAG_DIRECTORY, directory->flags);
   const auto node = context->vfs().findNode(path.native());
   ASSERT_TRUE(node);
   EXPECT_EQ(target.native(), node->target);

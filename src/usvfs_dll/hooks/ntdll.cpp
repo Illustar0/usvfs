@@ -693,10 +693,9 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 
   ULONG originalDisposition = CreateDisposition;
   CreateRerouter rerouter;
-  if (rerouter.rerouteCreate(
-          READ_CONTEXT(), callContext, inPathW, convertedDisposition,
-          (LPSECURITY_ATTRIBUTES)ObjectAttributes->SecurityDescriptor,
-          (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0, dosPath)) {
+  if (rerouter.rerouteCreate(READ_CONTEXT(), callContext, inPathW, convertedDisposition,
+                             nullptr, (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0,
+                             dosPath)) {
     switch (convertedDisposition) {
     case CREATE_NEW:
       CreateDisposition = FILE_CREATE;
