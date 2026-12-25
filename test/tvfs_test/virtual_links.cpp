@@ -20,6 +20,8 @@
 #include "tvfs_test.h"
 #include <exceptionex.h>
 #include <fstream>
+#include <sharedparameters.h>
+#include <stdexcept>
 #include <test_helpers.h>
 #include <usvfsparametersprivate.h>
 #include <vfs_namespace.h>
@@ -29,12 +31,72 @@ namespace
 namespace ush    = usvfs::shared;
 namespace scanfs = std::filesystem;
 
-ush::VfsNamespace publish()
+ush::VfsNamespace attach(const char* instance)
+{
+  ush::SharedMemoryT config(bi::open_only, instance);
+  const auto* params = config.find<usvfs::SharedParameters>("parameters").first;
+  if (!params) {
+    throw std::runtime_error("missing shared VFS parameters");
+  }
+  const auto identity = params->vfsIdentity();
+  return ush::VfsNamespace::openAttached(instance, identity.session,
+                                         identity.generation);
+}
+
+ush::VfsNamespace publish(const char* instance = defaultUsvfsParams()->instanceName)
 {
   char name[128]{};
   usvfsGetCurrentVFSName(name, sizeof(name));
   EXPECT_NE('\0', name[0]);
-  return ush::VfsNamespace::openAttached(defaultUsvfsParams()->instanceName, 1);
+  return attach(instance);
+}
+
+TEST_F(USVFSTest, RecreatingLongNamedVfsKeepsPreviousReadersIsolated)
+{
+  auto instance = "usvfs_session_" + std::to_string(::GetCurrentProcessId());
+  instance.resize(64, 'x');
+  auto params = defaultUsvfsParams(instance.c_str());
+  test::TemporaryDirectory temporary{L"usvfs_session_"};
+  const auto first  = temporary.root / L"first.ini";
+  const auto second = temporary.root / L"second.ini";
+  const auto path   = temporary.root / L"virtual.ini";
+  ASSERT_TRUE(std::ofstream(first).good());
+  ASSERT_TRUE(std::ofstream(second).good());
+  ASSERT_TRUE(usvfsCreateVFS(params.get()));
+  ON_BLOCK_EXIT([] {
+    usvfsDisconnectVFS();
+  });
+  auto early = attach(instance.c_str());
+  ASSERT_TRUE(early.addFile(L"early", L"old session"));
+  ASSERT_TRUE(usvfsVirtualLinkFile(first.c_str(), path.c_str(), 0));
+  auto previous = publish(instance.c_str());
+  ush::SharedMemoryT previousConfig(bi::open_only, instance.c_str());
+  usvfsAddSkipFileSuffix(L".ini");
+  ASSERT_FALSE(
+      usvfsVirtualLinkFile(second.c_str(), path.c_str(), LINKFLAG_FAILIFSKIPPED));
+
+  ASSERT_TRUE(usvfsCreateVFS(params.get()));
+  auto nextEarly = attach(instance.c_str());
+  EXPECT_FALSE(nextEarly.findNode(L"early"));
+  EXPECT_FALSE(nextEarly.findNode(path.native()));
+  ASSERT_TRUE(
+      usvfsVirtualLinkFile(second.c_str(), path.c_str(), LINKFLAG_FAILIFSKIPPED));
+  auto current       = publish(instance.c_str());
+  const auto oldFile = previous.findNode(path.native());
+  const auto newFile = current.findNode(path.native());
+  ASSERT_TRUE(oldFile);
+  ASSERT_TRUE(newFile);
+  EXPECT_EQ(first.native(), oldFile->target);
+  EXPECT_EQ(second.native(), newFile->target);
+
+  char name[128]{};
+  usvfsGetCurrentVFSName(name, sizeof(name));
+  EXPECT_EQ(current.shmName(), name);
+  ASSERT_TRUE(usvfsConnectVFS(params.get()));
+  const auto added = temporary.root / L"added.ini";
+  ASSERT_TRUE(usvfsVirtualLinkFile(second.c_str(), added.c_str(), 0));
+  EXPECT_TRUE(current.findNode(added.native()));
+  EXPECT_FALSE(previous.findNode(added.native()));
 }
 
 TEST_F(USVFSTestAuto, VirtualLinkFileKeepsBothMappingsOnConflict)

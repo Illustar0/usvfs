@@ -28,6 +28,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <dos_path.h>
 #include <inject.h>
 #include <ntdll_declarations.h>
+#include <sharedparameters.h>
 #include <shmlogger.h>
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
@@ -42,7 +43,6 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <mutex>
 
 namespace ush = usvfs::shared;
-namespace bip = boost::interprocess;
 
 using usvfs::log::ConvertLogLevel;
 
@@ -428,13 +428,8 @@ void __cdecl InitHooks(LPVOID parameters, size_t)
 
 void WINAPI usvfsGetCurrentVFSName(char* buffer, size_t size)
 {
-  ush::strncpy_sz(buffer, context->callParameters().currentSHMName, size);
-}
-
-BOOL WINAPI usvfsCreateVFS(const usvfsParameters* p)
-{
-  usvfs::HookContext::remove(p->instanceName);
-  return usvfsConnectVFS(p);
+  const auto name = context->publishedParameters().currentSHMName();
+  ush::strncpy_sz(buffer, name.c_str(), size);
 }
 
 /// Removes the hooks and frees the context, with `connectionMutex` held. Returns false,
@@ -462,7 +457,7 @@ static bool disconnectLocked(bool canWaitForHooks)
   return true;
 }
 
-BOOL WINAPI usvfsConnectVFS(const usvfsParameters* params)
+static BOOL connectVfs(const usvfsParameters* params, usvfs::HookContext::Mode mode)
 {
   // before the try, as its handler logs
   ensureLogger("usvfs");
@@ -473,13 +468,23 @@ BOOL WINAPI usvfsConnectVFS(const usvfsParameters* params)
       SetLastError(ERROR_BUSY);
       return FALSE;
     }
-    context = new usvfs::HookContext(*params, dllModule);
+    context = new usvfs::HookContext(*params, dllModule, mode);
 
     return TRUE;
   } catch (const std::exception& e) {
     spdlog::get("usvfs")->debug("failed to connect to vfs: {}", e.what());
     return FALSE;
   }
+}
+
+BOOL WINAPI usvfsCreateVFS(const usvfsParameters* params)
+{
+  return connectVfs(params, usvfs::HookContext::Mode::Create);
+}
+
+BOOL WINAPI usvfsConnectVFS(const usvfsParameters* params)
+{
+  return connectVfs(params, usvfs::HookContext::Mode::Connect);
 }
 
 void WINAPI usvfsDisconnectVFS()

@@ -30,7 +30,6 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <winapi.h>
 
 namespace bi = boost::interprocess;
-using usvfs::shared::SharedMemoryT;
 using usvfs::shared::VoidAllocatorT;
 
 using namespace usvfs;
@@ -56,24 +55,30 @@ void printBuffer(const char* buffer, size_t size)
   spdlog::get("hooks")->info(temp);
 }
 
-HookContext::HookContext(const usvfsParameters& params, HMODULE module)
+HookContext::HookContext(const usvfsParameters& params, HMODULE module, Mode mode)
     : m_ConfigurationSHM(bi::open_or_create, params.instanceName, 64 * 1024),
-      m_vfs(retrieveParameters(params)), m_DLLModule(module)
+      m_vfs(retrieveParameters(params, mode)), m_DLLModule(module)
 {
   if (s_Instance != nullptr) {
     throw std::runtime_error("singleton duplicate instantiation (HookContext)");
   }
 
+  if (!m_Parameters) {
+    m_Parameters = m_ConfigurationSHM.construct<SharedParameters>("parameters")(
+        params, m_vfs.session(),
+        VoidAllocatorT(m_ConfigurationSHM.get_segment_manager()));
+    if (!m_Parameters) {
+      USVFS_THROW_EXCEPTION(bi::bad_alloc());
+    }
+  } else if (m_vfs.isHost()) {
+    m_Parameters->resetSession(params, m_vfs.session());
+  }
+  spdlog::get("usvfs")->info("{} processes", m_Parameters->registeredProcessCount());
   spdlog::get("usvfs")->debug("context current shm: {}",
                               m_Parameters->currentSHMName());
 
   s_Instance = this;
   ++s_Generation;
-}
-
-void HookContext::remove(const char* instanceName)
-{
-  bi::shared_memory_object::remove(instanceName);
 }
 
 HookContext::~HookContext()
@@ -84,33 +89,18 @@ HookContext::~HookContext()
   s_Instance = nullptr;
 }
 
-shared::VfsNamespace HookContext::retrieveParameters(const usvfsParameters& params)
+shared::VfsNamespace HookContext::retrieveParameters(const usvfsParameters& params,
+                                                     Mode mode)
 {
-  std::pair<SharedParameters*, SharedMemoryT::size_type> res =
-      m_ConfigurationSHM.find<SharedParameters>("parameters");
-
-  const bool host = res.first == nullptr;
-  if (host) {
-    spdlog::get("usvfs")->info("create config in {}", ::GetCurrentProcessId());
-
-    res.first = m_ConfigurationSHM.construct<SharedParameters>("parameters")(
-        params, VoidAllocatorT(m_ConfigurationSHM.get_segment_manager()));
-
-    if (res.first == nullptr) {
-      USVFS_THROW_EXCEPTION(bi::bad_alloc());
-    }
-  } else {
-    spdlog::get("usvfs")->info("access existing config in {}", ::GetCurrentProcessId());
-  }
-
-  spdlog::get("usvfs")->info("{} processes", res.first->registeredProcessCount());
-
-  m_Parameters = res.first;
-  if (host) {
+  m_Parameters = m_ConfigurationSHM.find<SharedParameters>("parameters").first;
+  if (!m_Parameters || mode == Mode::Create) {
+    spdlog::get("usvfs")->info("create VFS session in {}", ::GetCurrentProcessId());
     return shared::VfsNamespace::createHost(params.instanceName);
   }
-  return shared::VfsNamespace::openAttached(params.instanceName,
-                                            m_Parameters->vfsGeneration());
+  spdlog::get("usvfs")->info("access existing config in {}", ::GetCurrentProcessId());
+  const auto identity = m_Parameters->vfsIdentity();
+  return shared::VfsNamespace::openAttached(params.instanceName, identity.session,
+                                            identity.generation);
 }
 
 HookContext::ConstPtr HookContext::readAccess(const char*)
@@ -141,14 +131,17 @@ void HookContext::setDebugParameters(LogLevel level, CrashDumpsType dumpType,
   m_Parameters->setDebugParameters(level, dumpType, dumpPath, delayProcess);
 }
 
-usvfsParameters HookContext::callParameters() const
+const SharedParameters& HookContext::publishedParameters() const
 {
   if (m_vfs.isHost()) {
-    const auto publication = m_vfs.ensurePublished();
-    m_Parameters->setVfsGeneration(publication.generation, publication.baseShmName,
-                                   publication.deltaShmPrefix);
+    m_Parameters->publishVfs(m_vfs.ensurePublished());
   }
-  return m_Parameters->makeLocal();
+  return *m_Parameters;
+}
+
+usvfsParameters HookContext::callParameters() const
+{
+  return publishedParameters().makeLocal();
 }
 
 std::wstring HookContext::dllPath() const

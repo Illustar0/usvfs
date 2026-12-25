@@ -2,6 +2,7 @@
 #include <logging.h>
 #include <sharedparameters.h>
 #include <usvfsparametersprivate.h>
+#include <vfs_namespace.h>
 
 namespace usvfs
 {
@@ -55,18 +56,16 @@ std::string ForcedLibrary::libraryPath() const
   return {m_libraryPath.begin(), m_libraryPath.end()};
 }
 
-SharedParameters::SharedParameters(const usvfsParameters& reference,
+SharedParameters::SharedParameters(const usvfsParameters& reference, uint64_t session,
                                    const shared::VoidAllocatorT& allocator)
-    : m_instanceName(reference.instanceName, allocator),
-      m_currentSHMName(reference.currentSHMName, allocator),
-      m_currentInverseSHMName(reference.currentInverseSHMName, allocator),
-      m_debugMode(reference.debugMode), m_logLevel(reference.logLevel),
-      m_crashDumpsType(reference.crashDumpsType),
-      m_crashDumpsPath(reference.crashDumpsPath, allocator),
-      m_delayProcess(reference.delayProcessMs), m_processBlacklist(allocator),
-      m_processList(allocator), m_fileSuffixSkipList(allocator),
-      m_directorySkipList(allocator), m_forcedLibraries(allocator)
-{}
+    : m_instanceName(allocator), m_currentSHMName(allocator),
+      m_currentInverseSHMName(allocator), m_crashDumpsPath(allocator),
+      m_processBlacklist(allocator), m_processList(allocator),
+      m_fileSuffixSkipList(allocator), m_directorySkipList(allocator),
+      m_forcedLibraries(allocator)
+{
+  resetSession(reference, session);
+}
 
 usvfsParameters SharedParameters::makeLocal() const
 {
@@ -96,28 +95,46 @@ std::string SharedParameters::currentInverseSHMName() const
   return {m_currentInverseSHMName.begin(), m_currentInverseSHMName.end()};
 }
 
-uint32_t SharedParameters::vfsGeneration() const
+VfsIdentity SharedParameters::vfsIdentity() const
 {
   bi::scoped_lock lock(m_mutex);
-  return m_vfsGeneration;
+  return {m_vfsSession, m_vfsGeneration};
 }
 
-void SharedParameters::setVfsGeneration(uint32_t generation, const std::string& base,
-                                        const std::string& delta)
+void SharedParameters::resetSession(const usvfsParameters& reference, uint64_t session)
+{
+  bi::scoped_lock lock(m_mutex);
+  m_processBlacklist.clear();
+  m_processList.clear();
+  m_fileSuffixSkipList.clear();
+  m_directorySkipList.clear();
+  m_forcedLibraries.clear();
+
+  m_instanceName          = reference.instanceName;
+  m_currentSHMName        = reference.currentSHMName;
+  m_currentInverseSHMName = reference.currentInverseSHMName;
+  m_debugMode             = reference.debugMode;
+  m_logLevel              = reference.logLevel;
+  m_crashDumpsType        = reference.crashDumpsType;
+  m_crashDumpsPath        = reference.crashDumpsPath;
+  m_delayProcess          = std::chrono::milliseconds(reference.delayProcessMs);
+  m_vfsSession            = session;
+  m_vfsGeneration         = 0;
+}
+
+void SharedParameters::publishVfs(const shared::VfsPublication& publication)
 {
   bi::scoped_lock lock(m_mutex);
   // Concurrent callers may finish publishing in a different order.
-  if (generation > m_vfsGeneration) {
-    setSHMNames(base, delta);
-    m_vfsGeneration = generation;
+  if (publication.session != m_vfsSession ||
+      publication.generation <= m_vfsGeneration) {
+    return;
   }
-}
-
-void SharedParameters::setSHMNames(const std::string& current,
-                                   const std::string& inverse)
-{
-  m_currentSHMName.assign(current.begin(), current.end());
-  m_currentInverseSHMName.assign(inverse.begin(), inverse.end());
+  m_currentSHMName.assign(publication.baseShmName.begin(),
+                          publication.baseShmName.end());
+  m_currentInverseSHMName.assign(publication.deltaShmPrefix.begin(),
+                                 publication.deltaShmPrefix.end());
+  m_vfsGeneration = publication.generation;
 }
 
 void SharedParameters::setDebugParameters(LogLevel level, CrashDumpsType dumpType,

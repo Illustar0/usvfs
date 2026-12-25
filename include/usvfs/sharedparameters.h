@@ -8,6 +8,17 @@
 namespace usvfs
 {
 
+namespace shared
+{
+  struct VfsPublication;
+}
+
+struct VfsIdentity
+{
+  uint64_t session;
+  uint32_t generation;
+};
+
 class ForcedLibrary
 {
 public:
@@ -29,7 +40,7 @@ public:
   SharedParameters(const SharedParameters& reference)            = delete;
   SharedParameters& operator=(const SharedParameters& reference) = delete;
 
-  SharedParameters(const usvfsParameters& reference,
+  SharedParameters(const usvfsParameters& reference, uint64_t session,
                    const shared::VoidAllocatorT& allocator);
 
   usvfsParameters makeLocal() const;
@@ -37,9 +48,9 @@ public:
   std::string instanceName() const;
   std::string currentSHMName() const;
   std::string currentInverseSHMName() const;
-  uint32_t vfsGeneration() const;
-  void setVfsGeneration(uint32_t generation, const std::string& base,
-                        const std::string& delta);
+  VfsIdentity vfsIdentity() const;
+  void resetSession(const usvfsParameters& reference, uint64_t session);
+  void publishVfs(const shared::VfsPublication& publication);
 
   void setDebugParameters(LogLevel level, CrashDumpsType dumpType,
                           const std::string& dumpPath,
@@ -96,9 +107,8 @@ private:
   using ForcedLibraries =
       boost::container::slist<ForcedLibrary, ForcedLibraryAllocatorT>;
 
-  void setSHMNames(const std::string& current, const std::string& inverse);
-
   mutable bi::interprocess_mutex m_mutex;
+  uint64_t m_vfsSession;
   uint32_t m_vfsGeneration{0};
   shared::StringT m_instanceName;
   shared::StringT m_currentSHMName;

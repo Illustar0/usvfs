@@ -39,7 +39,9 @@ protected:
 
   VfsNamespace attach()
   {
-    return VfsNamespace::openAttached(instance, host.ensurePublished().generation);
+    const auto publication = host.ensurePublished();
+    return VfsNamespace::openAttached(instance, publication.session,
+                                      publication.generation);
   }
 };
 
@@ -270,9 +272,47 @@ INSTANTIATE_TEST_SUITE_P(WriteModes, NamespaceStructureTest,
                                          NamespaceMode::PublishedHost,
                                          NamespaceMode::Attached));
 
+class RecreatedHostTest : public testing::TestWithParam<bool>
+{};
+
+TEST_P(RecreatedHostTest, OldReaderAndNewHostKeepIndependentMappings)
+{
+  const auto instance = "usvfs_recreated_" + std::to_string(::GetCurrentProcessId());
+  const auto openPrevious = [&] {
+    auto first            = VfsNamespace::createHost(instance);
+    const auto generation = GetParam() ? first.ensurePublished().generation : 0u;
+    return VfsNamespace::openAttached(instance, first.session(), generation);
+  };
+  auto previous = openPrevious();
+  ASSERT_TRUE(previous.addFile(L"Data/file", L"old"));
+
+  auto current = VfsNamespace::createHost(instance);
+  ASSERT_TRUE(current.addFile(L"Data/file", L"new"));
+  const auto publication = current.ensurePublished();
+  ASSERT_EQ(1u, publication.generation);
+  auto reader =
+      VfsNamespace::openAttached(instance, publication.session, publication.generation);
+  const auto oldFile = previous.findNode(L"Data/file");
+  const auto newFile = reader.findNode(L"Data/file");
+  ASSERT_TRUE(oldFile);
+  ASSERT_TRUE(newFile);
+  EXPECT_EQ(L"old", oldFile->target);
+  EXPECT_EQ(L"new", newFile->target);
+  ASSERT_TRUE(previous.addFile(L"Data/old", L"only old"));
+  ASSERT_TRUE(reader.addFile(L"Data/new", L"only new"));
+  EXPECT_FALSE(current.findNode(L"Data/old"));
+  EXPECT_FALSE(previous.findNode(L"Data/new"));
+  EXPECT_TRUE(current.findNode(L"Data/new"));
+}
+
+INSTANTIATE_TEST_SUITE_P(PreviousSession, RecreatedHostTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Published" : "Early";
+                         });
+
 TEST_F(VfsNamespaceTest, EarlyAttachmentCannotSeeStagedFiles)
 {
-  auto early = VfsNamespace::openAttached(instance, 0);
+  auto early = VfsNamespace::openAttached(instance, host.session(), 0);
   ASSERT_TRUE(early.addFile(L"early", L"before publication"));
   EXPECT_TRUE(early.findNode(L"early"));
   ASSERT_TRUE(host.addFile(L"staged", L"target"));

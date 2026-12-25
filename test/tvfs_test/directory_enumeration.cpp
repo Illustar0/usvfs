@@ -1582,7 +1582,7 @@ TEST_F(DeletedEntryListingTest, RemoteDeletionUnderCreateTargetHidesPhysicalName
   ASSERT_NO_FATAL_FAILURE(mapFile());
   const auto publication = context->vfs().ensurePublished();
   auto other             = usvfs::shared::VfsNamespace::openAttached(
-      defaultUsvfsParams()->instanceName, publication.generation);
+      defaultUsvfsParams()->instanceName, publication.session, publication.generation);
   ASSERT_TRUE(std::filesystem::remove(target));
   ASSERT_TRUE(other.removeWithTombstone(deleted.native(), target.native()));
   ASSERT_NO_FATAL_FAILURE(expectHiddenUntilRemapped());

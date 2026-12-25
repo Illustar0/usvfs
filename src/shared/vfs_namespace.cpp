@@ -3,6 +3,8 @@
 #include "stringcast.h"
 
 #include <algorithm>
+#include <atomic>
+#include <format>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -11,6 +13,21 @@ namespace usvfs::shared
 {
 namespace
 {
+  uint64_t nextSession()
+  {
+    static std::atomic<uint64_t> counter{[] {
+      LARGE_INTEGER ticks{};
+      ::QueryPerformanceCounter(&ticks);
+      return (uint64_t{::GetCurrentProcessId()} << 32) ^
+             static_cast<uint64_t>(ticks.QuadPart);
+    }()};
+    uint64_t session;
+    do {
+      session = counter.fetch_add(1, std::memory_order_relaxed);
+    } while (session == 0);
+    return session;
+  }
+
   std::wstring childPath(std::wstring_view parent, std::wstring_view name)
   {
     std::wstring path(parent);
@@ -29,25 +46,27 @@ namespace
 
 VfsNamespace VfsNamespace::createHost(std::string instanceName)
 {
-  return VfsNamespace(std::move(instanceName), 0, true);
+  return VfsNamespace(std::move(instanceName), nextSession(), 0, true);
 }
 
-VfsNamespace VfsNamespace::openAttached(std::string instanceName, uint32_t generation)
+VfsNamespace VfsNamespace::openAttached(std::string instanceName, uint64_t session,
+                                        uint32_t generation)
 {
-  return VfsNamespace(std::move(instanceName), generation, false);
+  return VfsNamespace(std::move(instanceName), session, generation, false);
 }
 
 VfsPublication VfsNamespace::names(uint32_t generation) const
 {
-  const auto prefix = "Local\\" + m_instance + "_vfs_";
+  const auto prefix = std::format("Local\\{}_{:016x}_vfs_", m_instance, m_session);
   const auto suffix = std::to_string(generation);
-  return {generation, generation ? prefix + "base_" + suffix : std::string{},
+  return {m_session, generation, generation ? prefix + "base_" + suffix : std::string{},
           prefix + "delta_" + suffix};
 }
 
-VfsNamespace::VfsNamespace(std::string instanceName, uint32_t generation, bool host)
-    : m_instance(std::move(instanceName)), m_host(host), m_frozen(!host),
-      m_publication(names(generation))
+VfsNamespace::VfsNamespace(std::string instanceName, uint64_t session,
+                           uint32_t generation, bool host)
+    : m_instance(std::move(instanceName)), m_session(session), m_host(host),
+      m_frozen(!host), m_publication(names(generation))
 {
   if (generation) {
     const auto name =

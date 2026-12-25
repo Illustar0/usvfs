@@ -50,15 +50,19 @@ public:
   typedef unsigned int DataIDT;
 
 public:
-  HookContext(const usvfsParameters& params, HMODULE module);
+  enum class Mode
+  {
+    Connect,
+    Create
+  };
+
+  HookContext(const usvfsParameters& params, HMODULE module, Mode mode = Mode::Connect);
 
   HookContext(const HookContext& reference) = delete;
 
   DLLEXPORT ~HookContext();
 
   HookContext& operator=(const HookContext& reference) = delete;
-
-  static void remove(const char* instance);
 
   /**
    * @brief get read access to the context, which other readers share. A thread may
@@ -92,6 +96,7 @@ public:
    * @return the parameters passed in on dll initialisation
    */
   usvfsParameters callParameters() const;
+  const SharedParameters& publishedParameters() const;
 
   /**
    * @return path to the calling library itself
@@ -148,7 +153,7 @@ private:
   static void unlock(HookContext* instance);
   static void unlockShared(const HookContext* instance);
 
-  shared::VfsNamespace retrieveParameters(const usvfsParameters& params);
+  shared::VfsNamespace retrieveParameters(const usvfsParameters& params, Mode mode);
 
 private:
   static HookContext* s_Instance;

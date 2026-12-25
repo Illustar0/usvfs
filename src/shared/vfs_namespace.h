@@ -9,6 +9,7 @@ namespace usvfs::shared
 {
 struct VfsPublication
 {
+  uint64_t session;
   uint32_t generation;
   std::string baseShmName;
   std::string deltaShmPrefix;
@@ -38,8 +39,10 @@ class VfsNamespace
 {
 public:
   static VfsNamespace createHost(std::string instanceName);
-  static VfsNamespace openAttached(std::string instanceName, uint32_t generation);
+  static VfsNamespace openAttached(std::string instanceName, uint64_t session,
+                                   uint32_t generation);
   bool isHost() const noexcept { return m_host; }
+  uint64_t session() const noexcept { return m_session; }
   VfsPublication ensurePublished();
   void clear();
   bool mergeDirectory(const ScannedDirectory& directory, bool createTarget);
@@ -79,7 +82,8 @@ public:
                                                 size_t& size) const;
 
 private:
-  VfsNamespace(std::string instanceName, uint32_t generation, bool host);
+  VfsNamespace(std::string instanceName, uint64_t session, uint32_t generation,
+               bool host);
   VfsPublication names(uint32_t generation) const;
   const BaseSnapshotView* base() const noexcept;
   const MaterializedDelta* overlay() const;
@@ -95,6 +99,7 @@ private:
 
   mutable std::shared_mutex m_mutex;
   const std::string m_instance;
+  const uint64_t m_session;
   const bool m_host;
   bool m_frozen;
   VfsPublication m_publication;

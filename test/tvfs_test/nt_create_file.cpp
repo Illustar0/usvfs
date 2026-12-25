@@ -350,7 +350,7 @@ TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
   ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
   const auto publication = context->vfs().ensurePublished();
   auto other             = usvfs::shared::VfsNamespace::openAttached(
-      defaultUsvfsParams()->instanceName, publication.generation);
+      defaultUsvfsParams()->instanceName, publication.session, publication.generation);
   ASSERT_TRUE(std::filesystem::remove(target));
   ASSERT_TRUE(other.removeWithTombstone(path.native(), target.native()));
   ASSERT_TRUE(std::filesystem::exists(path));
