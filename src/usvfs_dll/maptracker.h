@@ -17,37 +17,41 @@ namespace usvfs
 // the current drive; empty while they track none, as the process's own one is current.
 std::wstring trackedCurrentDirectory(const wchar_t* path);
 
+static inline DWORD pathAttributes(LPCWSTR fileName)
+{
+  PreserveGetLastError preserveLastError;
+  FunctionGroupLock lock(MutExHookGroup::FILE_ATTRIBUTES);
+  return ::GetFileAttributesW(fileName);
+}
+
 // returns true iff the path exists (checks only real paths)
 static inline bool pathExists(LPCWSTR fileName)
 {
-  FunctionGroupLock lock(MutExHookGroup::FILE_ATTRIBUTES);
-  DWORD attrib = GetFileAttributesW(fileName);
-  return attrib != INVALID_FILE_ATTRIBUTES;
+  return pathAttributes(fileName) != INVALID_FILE_ATTRIBUTES;
 }
 
 // returns true iff the path exists and is a file (checks only real paths)
 static inline bool pathIsFile(LPCWSTR fileName)
 {
-  FunctionGroupLock lock(MutExHookGroup::FILE_ATTRIBUTES);
-  DWORD attrib = GetFileAttributesW(fileName);
+  const DWORD attrib = pathAttributes(fileName);
   return attrib != INVALID_FILE_ATTRIBUTES && (attrib & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// returns true iff the path exists and is a file (checks only real paths)
+// returns true iff the path exists and is a directory (checks only real paths)
 static inline bool pathIsDirectory(LPCWSTR fileName)
 {
-  FunctionGroupLock lock(MutExHookGroup::FILE_ATTRIBUTES);
-  DWORD attrib = GetFileAttributesW(fileName);
-  return attrib != INVALID_FILE_ATTRIBUTES && (attrib & FILE_ATTRIBUTE_DIRECTORY);
+  const DWORD attrib = pathAttributes(fileName);
+  return attrib != INVALID_FILE_ATTRIBUTES && (attrib & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-// returns true iff the path does not exist but it parent directory does (checks only
+// returns true iff the path does not exist but its parent directory does (checks only
 // real paths)
 static inline bool pathDirectlyAvailable(LPCWSTR pathName)
 {
+  PreserveGetLastError preserveLastError;
   FunctionGroupLock lock(MutExHookGroup::FILE_ATTRIBUTES);
-  DWORD attrib = GetFileAttributesW(pathName);
-  return attrib == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+  const DWORD attrib = ::GetFileAttributesW(pathName);
+  return attrib == INVALID_FILE_ATTRIBUTES && ::GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 // The long form of `path`, a DOS path, as the disk resolves it with no hook answering
@@ -387,30 +391,18 @@ public:
     return path ? path->localDrivePath() : path;
   }
 
-  static RerouteW create(const HookContext::ConstPtr& context,
-                         const HookCallContext& callContext, const wchar_t* inPath,
-                         bool inverse = false)
+  static RerouteW
+  create(const HookContext::ConstPtr& context, const HookCallContext& callContext,
+         const wchar_t* inPath, bool inverse = false,
+         const std::optional<shared::DosPath>& resolvedPath = std::nullopt)
   {
     RerouteW result(inPath);
     if (!interestingPath(inPath) || !callContext.active()) {
       return result;
     }
-    if (const auto path = resolvePath(inPath)) {
+    if (const auto path = resolvedPath ? resolvedPath : resolvePath(inPath)) {
       result.applyMapping(context->vfs(), *path, inverse);
     }
-    return result;
-  }
-
-  static RerouteW createFromNtDosPath(const HookContext::ConstPtr& context,
-                                      const HookCallContext& callContext,
-                                      const wchar_t* inPath,
-                                      const shared::DosPath& ntDosPath)
-  {
-    RerouteW result(inPath);
-    if (!interestingPath(inPath) || !callContext.active()) {
-      return result;
-    }
-    result.applyMapping(context->vfs(), ntDosPath.localDrivePath(), false);
     return result;
   }
 
@@ -434,16 +426,17 @@ public:
     return result;
   }
 
-  static RerouteW createNew(const HookContext::ConstPtr& context,
-                            const HookCallContext& callContext, LPCWSTR inPath,
-                            bool createPath                          = true,
-                            LPSECURITY_ATTRIBUTES securityAttributes = nullptr)
+  static RerouteW
+  createNew(const HookContext::ConstPtr& context, const HookCallContext& callContext,
+            LPCWSTR inPath, bool createPath = true,
+            LPSECURITY_ATTRIBUTES securityAttributes           = nullptr,
+            const std::optional<shared::DosPath>& resolvedPath = std::nullopt)
   {
     RerouteW result(inPath);
     if (!interestingPath(inPath) || !callContext.active()) {
       return result;
     }
-    const auto path = resolvePath(inPath);
+    const auto path = resolvedPath ? resolvedPath : resolvePath(inPath);
     if (!path) {
       return result;
     }
@@ -549,24 +542,30 @@ public:
       LPSECURITY_ATTRIBUTES lpSecurityAttributes, bool nonDirectoryFile = false,
       const std::optional<shared::DosPath>& resolvedNtPath = std::nullopt)
   {
+    const auto resolvedPath =
+        (!RerouteW::interestingPath(lpFileName) || !callContext.active()) ? std::nullopt
+        : resolvedNtPath ? std::optional(resolvedNtPath->localDrivePath())
+                         : RerouteW::resolvePath(lpFileName);
+
     if (dwCreationDisposition == OPEN_EXISTING) {
       // Probe disk attributes only when a directory mapping may share a physical
-      // counterpart, a tombstone hides a deleted entry, or the caller allows
-      // opening a directory on a rerouted path.
-      m_reroute = resolvedNtPath
-                      ? RerouteW::createFromNtDosPath(context, callContext, lpFileName,
-                                                      *resolvedNtPath)
-                      : RerouteW::create(context, callContext, lpFileName);
-      if (!m_reroute.wasRerouted() ||
-          (!m_reroute.newReroute() && !m_reroute.mappedDirectory() &&
-           nonDirectoryFile)) {
+      // counterpart or the caller allows opening a directory on a rerouted path.
+      m_reroute =
+          RerouteW::create(context, callContext, lpFileName, false, resolvedPath);
+      if (!m_reroute.wasRerouted() || m_reroute.newReroute() ||
+          (!m_reroute.mappedDirectory() && nonDirectoryFile)) {
         return true;
       }
-      const DWORD virtAttr = GetFileAttributesW(lpFileName);
+      const DWORD virtAttr = pathAttributes(m_reroute.fileName());
       m_isDir =
           virtAttr != INVALID_FILE_ATTRIBUTES && (virtAttr & FILE_ATTRIBUTE_DIRECTORY);
-      if (m_isDir && pathIsDirectory(lpFileName)) {
-        m_reroute = RerouteW::noReroute(lpFileName);
+      if (m_isDir) {
+        const auto resolvedWin32Path =
+            resolvedPath ? std::optional(resolvedPath->win32Path()) : std::nullopt;
+        if (pathIsDirectory(resolvedWin32Path ? resolvedWin32Path->c_str()
+                                              : lpFileName)) {
+          m_reroute = RerouteW::noReroute(lpFileName);
+        }
       }
       return true;
     }
@@ -578,11 +577,19 @@ public:
     };
     Open open = Open::existing;
 
-    m_reroute            = RerouteW::create(context, callContext, lpFileName);
-    const DWORD virtAttr = m_reroute.newReroute() ? INVALID_FILE_ATTRIBUTES
-                                                  : GetFileAttributesW(lpFileName);
-    bool isFile          = virtAttr != INVALID_FILE_ATTRIBUTES &&
-                           (virtAttr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    const auto resolvedWin32Path =
+        resolvedPath ? std::optional(resolvedPath->win32Path()) : std::nullopt;
+    const LPCWSTR unredirectedWin32Path =
+        resolvedWin32Path ? resolvedWin32Path->c_str() : lpFileName;
+
+    m_reroute = RerouteW::create(context, callContext, lpFileName, false, resolvedPath);
+    const LPCWSTR probePath = m_reroute.newReroute()    ? nullptr
+                              : m_reroute.wasRerouted() ? m_reroute.fileName()
+                                                        : unredirectedWin32Path;
+    const DWORD virtAttr =
+        probePath ? pathAttributes(probePath) : INVALID_FILE_ATTRIBUTES;
+    bool isFile = virtAttr != INVALID_FILE_ATTRIBUTES &&
+                  (virtAttr & FILE_ATTRIBUTE_DIRECTORY) == 0;
     m_isDir =
         virtAttr != INVALID_FILE_ATTRIBUTES && (virtAttr & FILE_ATTRIBUTE_DIRECTORY);
 
@@ -621,18 +628,18 @@ public:
       break;
     }
 
-    if (m_isDir && pathIsDirectory(lpFileName))
+    if (m_isDir && pathIsDirectory(unredirectedWin32Path))
       m_reroute = RerouteW::noReroute(lpFileName);
 
     if (m_reroute.wasRerouted() && open == Open::create &&
         (m_reroute.newReroute() || pathIsDirectory(m_reroute.fileName())))
       m_reroute = RerouteW::createNew(context, callContext, lpFileName, true,
-                                      lpSecurityAttributes);
+                                      lpSecurityAttributes, resolvedPath);
 
     if (!m_isDir && !isFile && !m_reroute.wasRerouted() &&
         (open == Open::create || open == Open::empty)) {
       m_reroute = RerouteW::createNew(context, callContext, lpFileName, true,
-                                      lpSecurityAttributes);
+                                      lpSecurityAttributes, resolvedPath);
 
       bool newFile =
           !m_reroute.wasRerouted() && pathDirectlyAvailable(m_reroute.fileName());
@@ -673,9 +680,7 @@ public:
       // m_error != ERROR_SUCCESS means we are overriding the error on success
       if (m_error == ERROR_SUCCESS)
         m_error = m_originalError;
-    } else if (m_originalError == ERROR_PATH_NOT_FOUND && m_directlyAvailable)
-      m_error = ERROR_FILE_NOT_FOUND;
-    else
+    } else
       m_error = m_originalError;
     if (m_error != m_originalError)
       callContext.updateLastError(m_error);
@@ -702,10 +707,9 @@ public:
   }
 
 private:
-  DWORD m_error            = ERROR_SUCCESS;
-  DWORD m_originalError    = ERROR_SUCCESS;
-  bool m_directlyAvailable = false;
-  bool m_isDir             = false;
+  DWORD m_error         = ERROR_SUCCESS;
+  DWORD m_originalError = ERROR_SUCCESS;
+  bool m_isDir          = false;
   RerouteW m_reroute;
 };
 
