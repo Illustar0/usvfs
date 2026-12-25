@@ -627,8 +627,7 @@ public:
     if (m_isDir && pathIsDirectory(unredirectedWin32Path))
       m_reroute = RerouteW::noReroute(lpFileName);
 
-    if (m_reroute.wasRerouted() && open == Open::create &&
-        (m_reroute.newReroute() || pathIsDirectory(m_reroute.fileName())))
+    if (m_reroute.wasRerouted() && open == Open::create && m_reroute.newReroute())
       m_reroute = RerouteW::createNew(context, callContext, lpFileName, true,
                                       lpSecurityAttributes, resolvedPath);
 

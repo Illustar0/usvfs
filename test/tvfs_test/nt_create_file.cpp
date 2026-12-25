@@ -59,9 +59,10 @@ protected:
     temporary.clear();
   }
 
-  static constexpr ULONG fileOpen   = 1;
-  static constexpr ULONG fileCreate = 2;
-  static constexpr ULONG fileOpenIf = 3;
+  static constexpr ULONG fileOpen        = 1;
+  static constexpr ULONG fileCreate      = 2;
+  static constexpr ULONG fileOpenIf      = 3;
+  static constexpr ULONG fileOverwriteIf = 5;
 
   NTSTATUS open(const std::wstring& ntPath, ULONG disposition = fileOpen,
                 ULONG type = FILE_NON_DIRECTORY_FILE)
@@ -72,11 +73,12 @@ protected:
                                  static_cast<PUNICODE_STRING>(name),
                                  OBJ_CASE_INSENSITIVE};
     IO_STATUS_BLOCK status{};
-    HANDLE handle            = nullptr;
-    const ACCESS_MASK access = disposition == fileOpenIf || disposition == fileCreate
-                                   ? FILE_GENERIC_READ | FILE_GENERIC_WRITE
-                                   : FILE_GENERIC_READ;
-    const auto result        = usvfs::hook_NtCreateFile(
+    HANDLE handle        = nullptr;
+    const bool canCreate = disposition == fileOpenIf || disposition == fileCreate ||
+                           disposition == fileOverwriteIf;
+    const ACCESS_MASK access =
+        canCreate ? FILE_GENERIC_READ | FILE_GENERIC_WRITE : FILE_GENERIC_READ;
+    const auto result = usvfs::hook_NtCreateFile(
         &handle, access, &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
         type | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
@@ -577,6 +579,50 @@ TEST_F(NtCreateFileTest, FileCreateCollidesWithPureVirtualDirectory)
   EXPECT_EQ(target, node->target);
   EXPECT_EQ(usvfs::shared::VFS_FLAG_DIRECTORY, node->flags);
 }
+
+class VirtualDirectoryOverwriteTest : public NtCreateFileTest,
+                                      public testing::WithParamInterface<bool>
+{
+protected:
+  const test::path overwrite = temporary.root / L"overwrite";
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(NtCreateFileTest::SetUp());
+    ASSERT_TRUE(std::filesystem::create_directory(overwrite));
+    if (GetParam()) {
+      ASSERT_TRUE(context->vfs().addDirectory(data.native(), overwrite.native() + L"\\",
+                                              usvfs::shared::VFS_FLAG_CREATETARGET));
+    }
+  }
+};
+
+TEST_P(VirtualDirectoryOverwriteTest, FileOverwriteIfPreservesMappedDirectory)
+{
+  const auto path   = data / L"virtual";
+  const auto target = mod.native() + L"\\";
+  ASSERT_TRUE(context->vfs().addDirectory(path.native(), target));
+
+  const auto result =
+      open(LR"(\??\)" + path.native(), fileOverwriteIf, FILE_NON_DIRECTORY_FILE);
+
+  EXPECT_EQ(STATUS_FILE_IS_A_DIRECTORY, result);
+  EXPECT_FALSE(std::filesystem::is_regular_file(path));
+  EXPECT_FALSE(std::filesystem::is_regular_file(overwrite / L"virtual"));
+  EXPECT_TRUE(std::filesystem::is_empty(data));
+  EXPECT_TRUE(std::filesystem::is_empty(overwrite));
+  EXPECT_TRUE(std::filesystem::is_directory(mod));
+  const auto node = context->vfs().findNode(path.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(usvfs::shared::VFS_FLAG_DIRECTORY, node->flags);
+  EXPECT_EQ(target, node->target);
+}
+
+INSTANTIATE_TEST_SUITE_P(CreateTarget, VirtualDirectoryOverwriteTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "WithCreateTarget"
+                                             : "WithoutCreateTarget";
+                         });
 
 TEST_F(NtCreateFileTest, FileOverwriteWithWriteDataTruncatesOnlyTheMappedFile)
 {
