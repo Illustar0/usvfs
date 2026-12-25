@@ -150,6 +150,149 @@ INSTANTIATE_TEST_SUITE_P(Capacity, VfsDumpBufferTest,
                            return info.param.name;
                          });
 
+class VfsValidationTest : public USVFSTest
+{
+protected:
+  test::TemporaryDirectory temporary{L"usvfs_validation_"};
+  const scanfs::path mod      = temporary.root / L"mod";
+  const scanfs::path source   = mod / L"source.dll";
+  const scanfs::path existing = temporary.root / L"existing.dll";
+  const scanfs::path data     = temporary.root / L"data";
+  std::string originalTree;
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(USVFSTest::SetUp());
+    ASSERT_TRUE(usvfsCreateVFS(defaultUsvfsParams().get()));
+    ASSERT_TRUE(scanfs::create_directory(mod));
+    ASSERT_TRUE(scanfs::create_directory(data));
+    ASSERT_TRUE(std::ofstream(source).good());
+    ASSERT_TRUE(usvfsVirtualLinkFile(source.c_str(), existing.c_str(), 0));
+    auto reader = publish();
+    ASSERT_EQ(existing.native(), reader.findInverse(source.native()));
+    ASSERT_FALSE(reader.findNode(data.native()));
+    std::ostringstream output;
+    reader.dumpTree(output);
+    originalTree = output.str();
+  }
+
+  void TearDown() override
+  {
+    usvfsDisconnectVFS();
+    USVFSTest::TearDown();
+  }
+
+  void expectMappingsUnchanged(const ush::VfsNamespace& reader)
+  {
+    std::ostringstream output;
+    reader.dumpTree(output);
+    EXPECT_EQ(originalTree, output.str());
+    EXPECT_EQ(existing.native(), reader.findInverse(source.native()));
+    EXPECT_FALSE(reader.findNode(data.native()));
+    EXPECT_TRUE(scanfs::is_empty(data));
+  }
+};
+
+using LinkExport = decltype(&usvfsVirtualLinkFile);
+
+class InvalidLinkTest : public VfsValidationTest,
+                        public testing::WithParamInterface<LinkExport>
+{
+protected:
+  LPCWSTR validSource() const
+  {
+    return GetParam() == usvfsVirtualLinkFile ? source.c_str() : mod.c_str();
+  }
+};
+
+TEST_P(InvalidLinkTest, RejectsDisconnectedVfs)
+{
+  auto reader            = publish();
+  const auto link        = GetParam();
+  const auto linkSource  = validSource();
+  const auto destination = data / L"new";
+  usvfsDisconnectVFS();
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = link(linkSource, destination.c_str(), 0);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  ASSERT_NO_FATAL_FAILURE(expectMappingsUnchanged(reader));
+}
+
+TEST_P(InvalidLinkTest, RejectsNullSourceBeforeAddingParents)
+{
+  auto reader            = publish();
+  const auto link        = GetParam();
+  const auto destination = data / L"new";
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = link(nullptr, destination.c_str(), 0);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  ASSERT_NO_FATAL_FAILURE(expectMappingsUnchanged(reader));
+}
+
+TEST_P(InvalidLinkTest, RejectsNullDestination)
+{
+  auto reader           = publish();
+  const auto link       = GetParam();
+  const auto linkSource = validSource();
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = link(linkSource, nullptr, 0);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  ASSERT_NO_FATAL_FAILURE(expectMappingsUnchanged(reader));
+}
+
+INSTANTIATE_TEST_SUITE_P(Exports, InvalidLinkTest,
+                         testing::Values(&usvfsVirtualLinkFile,
+                                         &usvfsVirtualLinkDirectoryStatic),
+                         [](const testing::TestParamInfo<LinkExport>& info) {
+                           return info.param == usvfsVirtualLinkFile ? "File"
+                                                                     : "Directory";
+                         });
+
+TEST_F(VfsValidationTest, DumpRejectsDisconnectedVfs)
+{
+  auto reader = publish();
+  usvfsDisconnectVFS();
+  char buffer = '#';
+  size_t size = sizeof(buffer);
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = usvfsCreateVFSDump(&buffer, &size);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  EXPECT_EQ('#', buffer);
+  EXPECT_EQ(sizeof(buffer), size);
+  ASSERT_NO_FATAL_FAILURE(expectMappingsUnchanged(reader));
+}
+
+TEST_F(VfsValidationTest, DumpRejectsNullSize)
+{
+  auto reader = publish();
+  char buffer = '#';
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = usvfsCreateVFSDump(&buffer, nullptr);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, error);
+  EXPECT_EQ('#', buffer);
+  ASSERT_NO_FATAL_FAILURE(expectMappingsUnchanged(reader));
+}
+
 TEST_F(USVFSTest, RecreatingLongNamedVfsKeepsPreviousReadersIsolated)
 {
   auto instance = "usvfs_session_" + std::to_string(::GetCurrentProcessId());

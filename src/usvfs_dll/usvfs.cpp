@@ -631,6 +631,11 @@ static bool fileNameInSkipSuffixes(std::wstring_view name,
 BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
                                  unsigned int flags)
 {
+  if (context == nullptr || source == nullptr || destination == nullptr) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
   // TODO difference between winapi and ntdll api regarding system32 vs syswow64
   // (and other windows links?)
   try {
@@ -755,6 +760,11 @@ private:
 BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
                                             unsigned int flags)
 {
+  if (context == nullptr || source == nullptr || destination == nullptr) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
   try {
     if ((flags & LINKFLAG_FAILIFEXISTS) && winapi::ex::wide::fileExists(destination)) {
       SetLastError(ERROR_FILE_EXISTS);
@@ -835,7 +845,11 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommand
 
 BOOL WINAPI usvfsCreateVFSDump(LPSTR buffer, size_t* size)
 {
-  assert(size != nullptr);
+  if (context == nullptr || size == nullptr) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
   std::ostringstream output;
   context->vfs().dumpTree(output);
   const auto str        = output.str();
