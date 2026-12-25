@@ -260,6 +260,45 @@ INSTANTIATE_TEST_SUITE_P(Exports, InvalidLinkTest,
                                                                      : "Directory";
                          });
 
+struct InvalidDirectorySource
+{
+  const wchar_t* relativePath;
+  DWORD error;
+  const char* name;
+};
+
+class InvalidDirectorySourceTest
+    : public VfsValidationTest,
+      public testing::WithParamInterface<InvalidDirectorySource>
+{};
+
+TEST_P(InvalidDirectorySourceTest, RecursiveLinkRejectsInvalidSourceWithoutMutatingVfs)
+{
+  auto reader            = publish();
+  const auto linkSource  = mod / GetParam().relativePath;
+  const auto destination = data / L"new";
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL result = usvfsVirtualLinkDirectoryStatic(
+      linkSource.c_str(), destination.c_str(), LINKFLAG_RECURSIVE);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(GetParam().error, error);
+  EXPECT_FALSE(reader.findNode(destination.native()));
+  expectMappingsUnchanged(reader);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Recursive, InvalidDirectorySourceTest,
+    testing::Values(
+        InvalidDirectorySource{L"missing", ERROR_FILE_NOT_FOUND, "Missing"},
+        InvalidDirectorySource{L"missing\\sub", ERROR_PATH_NOT_FOUND, "MissingParent"},
+        InvalidDirectorySource{L"source.dll", ERROR_DIRECTORY, "RegularFile"}),
+    [](const testing::TestParamInfo<InvalidDirectorySource>& info) {
+      return info.param.name;
+    });
+
 TEST_F(VfsValidationTest, DumpRejectsDisconnectedVfs)
 {
   auto reader = publish();

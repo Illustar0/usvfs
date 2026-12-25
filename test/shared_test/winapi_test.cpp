@@ -19,6 +19,7 @@ using winapi::ex::wide::DirectoryId;
 using winapi::ex::wide::queryDirectoryId;
 using winapi::ex::wide::quickFindFiles;
 using winapi::ex::wide::ReparseCycleGuard;
+using winapi::ex::wide::scanDirectory;
 
 class QuickFindFilesTest : public testing::Test
 {
@@ -30,6 +31,7 @@ protected:
   std::span<std::byte> callerBuffer;
   bool sentFirstPage = false;
   bool sentLastPage  = false;
+  NTSTATUS endStatus = STATUS_NO_MORE_FILES;
 
   QuickFindFilesTest()
   {
@@ -70,7 +72,7 @@ private:
       }
     }
     if (active->sentLastPage) {
-      return STATUS_NO_MORE_FILES;
+      return active->endStatus;
     }
     if (length < sizeof(active->records)) {
       ADD_FAILURE() << "Query buffer too small for test records";
@@ -189,6 +191,98 @@ TEST_F(QuickFindFilesTest, StopsBeforeMisalignedNextRecord)
   ASSERT_EQ(1u, files.size());
   EXPECT_EQ(L"a", files.front().fileName);
 }
+
+class DirectoryScanTest : public QuickFindFilesTest
+{
+protected:
+  test::TemporaryDirectory directory{L"usvfs_scan_"};
+  alignas(FILE_FULL_DIR_INFORMATION) std::byte buffer[sizeof(records)];
+};
+
+TEST_F(DirectoryScanTest, ReportsInvalidBufferBeforeQuerying)
+{
+  const auto shortBuffer = std::span(buffer).first(sizeof(records[0]) - 1);
+
+  const auto result = scanDirectory(directory.root.c_str(), L"*", shortBuffer);
+
+  EXPECT_EQ(ERROR_INVALID_PARAMETER, result.error);
+  EXPECT_TRUE(result.entries.empty());
+  EXPECT_FALSE(sentFirstPage);
+}
+
+TEST_F(DirectoryScanTest, NoMatchingFilesIsAnEmptySuccess)
+{
+  sentLastPage = true;
+  endStatus    = STATUS_NO_SUCH_FILE;
+
+  const auto result = scanDirectory(directory.root.c_str(), L"*",
+                                    std::span(buffer).first(sizeof(records[0])));
+
+  EXPECT_EQ(ERROR_SUCCESS, result.error);
+  EXPECT_TRUE(result.entries.empty());
+}
+
+TEST_F(DirectoryScanTest, ReportsQueryFailureAfterValidPage)
+{
+  endStatus = STATUS_OBJECT_PATH_NOT_FOUND;
+
+  const auto result = scanDirectory(directory.root.c_str(), L"*", buffer);
+
+  EXPECT_EQ(ERROR_PATH_NOT_FOUND, result.error);
+  ASSERT_EQ(1u, result.entries.size());
+  EXPECT_EQ(L"a", result.entries.front().fileName);
+}
+
+struct DirectoryRecordCase
+{
+  const char* name;
+  ULONG nameBytes;
+  ULONG nextOffset;
+  size_t returned;
+  DWORD error;
+  size_t entryCount;
+};
+
+class DirectoryRecordTest : public DirectoryScanTest,
+                            public testing::WithParamInterface<DirectoryRecordCase>
+{};
+
+TEST_P(DirectoryRecordTest, ReportsInvalidDataAndKeepsValidPrefix)
+{
+  const auto& record         = GetParam();
+  records[0].FileNameLength  = record.nameBytes;
+  records[0].NextEntryOffset = record.nextOffset;
+  bytesReturned              = record.returned;
+
+  const auto result = scanDirectory(directory.root.c_str(), L"*", buffer);
+
+  EXPECT_EQ(record.error, result.error);
+  EXPECT_EQ(record.entryCount, result.entries.size());
+}
+
+constexpr ULONG headerBytes = offsetof(FILE_FULL_DIR_INFORMATION, FileName);
+constexpr ULONG stride      = sizeof(FILE_FULL_DIR_INFORMATION);
+constexpr ULONG nameBytes   = sizeof(WCHAR);
+constexpr ULONG pageBytes   = stride + headerBytes + nameBytes;
+constexpr DirectoryRecordCase directoryRecords[] = {
+    {"ZeroBytes", nameBytes, 0, 0, ERROR_INVALID_DATA, 0},
+    {"OversizedPage", nameBytes, 0, 2 * stride + 1, ERROR_INVALID_DATA, 0},
+    {"TruncatedHeader", nameBytes, 0, headerBytes - 1, ERROR_INVALID_DATA, 0},
+    {"OddNameLength", nameBytes - 1, 0, headerBytes + nameBytes, ERROR_INVALID_DATA, 0},
+    {"TruncatedName", nameBytes, stride, pageBytes - 1, ERROR_INVALID_DATA, 1},
+    {"ExactName", nameBytes, stride, pageBytes, ERROR_SUCCESS, 2},
+    {"Overlapping", stride - headerBytes + nameBytes, stride, pageBytes,
+     ERROR_INVALID_DATA, 0},
+    {"ExactOffset", stride - headerBytes, stride, pageBytes, ERROR_SUCCESS, 2},
+    {"Misaligned", nameBytes, headerBytes + nameBytes, pageBytes, ERROR_INVALID_DATA,
+     1},
+    {"BeyondEnd", nameBytes, stride, stride - 1, ERROR_INVALID_DATA, 1},
+    {"MissingNextRecord", nameBytes, stride, stride, ERROR_INVALID_DATA, 1}};
+
+INSTANTIATE_TEST_SUITE_P(Scan, DirectoryRecordTest, testing::ValuesIn(directoryRecords),
+                         [](const testing::TestParamInfo<DirectoryRecordCase>& info) {
+                           return info.param.name;
+                         });
 
 TEST(DirectoryIdTest, IncludesVolumeAndHighFileIdBytes)
 {

@@ -560,6 +560,15 @@ private:
 
 inline constexpr size_t kDirectoryScanBufferSize = 64 * 1024;
 
+struct DirectoryScanResult
+{
+  std::vector<FileResult> entries;
+  DWORD error;
+};
+
+DirectoryScanResult scanDirectory(LPCWSTR directoryName, LPCWSTR pattern,
+                                  std::span<std::byte> buffer);
+
 // The caller may reuse the aligned FILE_FULL_DIR_INFORMATION buffer as soon as
 // the call returns. Each result owns its name, including across query batches.
 std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern);

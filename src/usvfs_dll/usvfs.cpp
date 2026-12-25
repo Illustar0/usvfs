@@ -706,9 +706,11 @@ private:
 
   DWORD scanChildren(ush::ScannedDirectory& parent, const std::wstring& path)
   {
-    // quickFindFiles owns the returned names, so descent can reuse the same buffer.
-    auto entries = winapi::ex::wide::quickFindFiles(path.c_str(), L"*", buffer);
-    for (auto& entry : entries) {
+    auto result = winapi::ex::wide::scanDirectory(path.c_str(), L"*", buffer);
+    if (result.error != ERROR_SUCCESS) {
+      return result.error;
+    }
+    for (auto& entry : result.entries) {
       auto& name = entry.fileName;
       if (name == L"." || name == L"..") {
         continue;
@@ -774,11 +776,7 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
     auto& vfs = context->vfs();
     ush::ScannedDirectory root;
     root.destinationKey = treeKeyOfLinkPath(destination);
-    if (!assertPathExists(vfs, root.destinationKey)) {
-      SetLastError(ERROR_PATH_NOT_FOUND);
-      return FALSE;
-    }
-    root.source = source;
+    root.source         = source;
     if (flags & LINKFLAG_RECURSIVE) {
       root.sourceKey    = treeKeyOfLinkPath(source);
       const DWORD error = DirectoryScanner(*context, flags).scan(root);
@@ -786,6 +784,10 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
         SetLastError(error);
         return FALSE;
       }
+    }
+    if (!assertPathExists(vfs, root.destinationKey)) {
+      SetLastError(ERROR_PATH_NOT_FOUND);
+      return FALSE;
     }
     if (!vfs.mergeDirectory(root, (flags & LINKFLAG_CREATETARGET) != 0)) {
       SetLastError(ERROR_INVALID_DATA);

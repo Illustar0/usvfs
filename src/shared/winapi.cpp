@@ -407,6 +407,23 @@ namespace
     return std::unique_ptr<void, CloseDirectoryHandle>(
         handle == INVALID_HANDLE_VALUE ? nullptr : handle);
   }
+
+  DWORD directoryQueryError(HANDLE handle, NTSTATUS status)
+  {
+    FILE_STANDARD_INFO info{};
+    if (::GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof(info)) &&
+        !info.Directory) {
+      return ERROR_DIRECTORY;
+    }
+
+    using ConvertStatus          = ULONG(NTAPI*)(NTSTATUS);
+    static const auto toDosError = reinterpret_cast<ConvertStatus>(
+        ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+    const DWORD error = toDosError ? toDosError(status) : ERROR_INVALID_DATA;
+    return error == ERROR_SUCCESS || error == ERROR_MR_MID_NOT_FOUND
+               ? ERROR_INVALID_DATA
+               : error;
+  }
 }  // namespace
 
 std::optional<DirectoryId> queryDirectoryId(HANDLE directoryHandle) noexcept
@@ -475,18 +492,25 @@ std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern)
 std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern,
                                        std::span<std::byte> buffer)
 {
-  std::vector<FileResult> result;
-  if (!pattern || buffer.size() < sizeof(FILE_FULL_DIR_INFORMATION) ||
+  return scanDirectory(directoryName, pattern, buffer).entries;
+}
+
+DirectoryScanResult scanDirectory(LPCWSTR directoryName, LPCWSTR pattern,
+                                  std::span<std::byte> buffer)
+{
+  if (!directoryName || !*directoryName || !pattern ||
+      buffer.size() < sizeof(FILE_FULL_DIR_INFORMATION) ||
       buffer.size() > std::numeric_limits<ULONG>::max() ||
       reinterpret_cast<uintptr_t>(buffer.data()) % alignof(FILE_FULL_DIR_INFORMATION) !=
           0) {
-    return result;
+    return {{}, ERROR_INVALID_PARAMETER};
   }
   const auto directory = openDirectory(directoryName, GENERIC_READ);
   if (!directory) {
-    return result;
+    return {{}, ::GetLastError()};
   }
 
+  std::vector<FileResult> entries;
   constexpr size_t headerSize = offsetof(FILE_FULL_DIR_INFORMATION, FileName);
   usvfs::UnicodeString expression(pattern);
   auto* filter = static_cast<PUNICODE_STRING>(expression);
@@ -498,43 +522,45 @@ std::vector<FileResult> quickFindFiles(LPCWSTR directoryName, LPCWSTR pattern,
                              FileFullDirectoryInformation, FALSE, filter, FALSE);
     // The first query binds the search expression to this directory handle.
     filter = nullptr;
+    if (res == STATUS_NO_MORE_FILES || res == STATUS_NO_SUCH_FILE) {
+      return {std::move(entries), ERROR_SUCCESS};
+    }
     if (res != STATUS_SUCCESS) {
-      break;
+      return {std::move(entries), directoryQueryError(directory.get(), res)};
     }
 
     const size_t bytesReturned = status.Information;
     if (bytesReturned == 0 || bytesReturned > buffer.size()) {
-      break;
+      return {std::move(entries), ERROR_INVALID_DATA};
     }
 
     size_t offset = 0;
     while (offset < bytesReturned) {
       const size_t remaining = bytesReturned - offset;
       if (remaining < headerSize) {
-        return result;
+        return {std::move(entries), ERROR_INVALID_DATA};
       }
       const auto* info =
           reinterpret_cast<const FILE_FULL_DIR_INFORMATION*>(buffer.data() + offset);
-      if (info->FileNameLength > remaining - headerSize) {
-        return result;
+      const size_t nameBytes = info->FileNameLength;
+      const size_t next      = info->NextEntryOffset;
+      if (nameBytes > remaining - headerSize || nameBytes % sizeof(WCHAR) != 0 ||
+          (next != 0 && next < headerSize + nameBytes)) {
+        return {std::move(entries), ERROR_INVALID_DATA};
       }
 
-      result.push_back(
-          {std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t)),
-           info->FileAttributes});
+      entries.push_back({std::wstring(info->FileName, nameBytes / sizeof(WCHAR)),
+                         info->FileAttributes});
 
-      if (info->NextEntryOffset == 0) {
+      if (next == 0) {
         break;
       }
-      if (info->NextEntryOffset > remaining ||
-          info->NextEntryOffset % alignof(FILE_FULL_DIR_INFORMATION) != 0) {
-        return result;
+      if (next >= remaining || next % alignof(FILE_FULL_DIR_INFORMATION) != 0) {
+        return {std::move(entries), ERROR_INVALID_DATA};
       }
-      offset += info->NextEntryOffset;
+      offset += next;
     }
   }
-
-  return result;
 }
 
 bool createPath(boost::filesystem::path path, LPSECURITY_ATTRIBUTES securityAttributes)
