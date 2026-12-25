@@ -121,6 +121,33 @@ protected:
   }
 };
 
+TEST_F(NtCreateFileTest, NullQueryAttributesFailAndPreserveLastError)
+{
+  const auto expectFailure = [](auto query) {
+    ::SetLastError(ERROR_MORE_DATA);
+    const auto result = query();
+    const DWORD error = ::GetLastError();
+    EXPECT_LT(result, 0);
+    EXPECT_EQ(ERROR_MORE_DATA, error);
+  };
+
+  FILE_BASIC_INFORMATION basic{};
+  expectFailure([&] {
+    return usvfs::hook_NtQueryAttributesFile(nullptr, &basic);
+  });
+  FILE_NETWORK_OPEN_INFORMATION full{};
+  expectFailure([&] {
+    return usvfs::hook_NtQueryFullAttributesFile(nullptr, &full);
+  });
+  IO_STATUS_BLOCK status{};
+  FILE_STAT_INFORMATION stat{};
+  constexpr auto fileStatInformation = static_cast<FILE_INFORMATION_CLASS>(68);
+  expectFailure([&] {
+    return usvfs::hook_NtQueryInformationByName(nullptr, &status, &stat, sizeof(stat),
+                                                fileStatInformation);
+  });
+}
+
 TEST_F(NtCreateFileTest, ReadsUnmappedPhysicalFile)
 {
   const auto path = data / L"physical.ini";

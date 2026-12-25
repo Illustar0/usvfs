@@ -81,6 +81,9 @@ std::ostream& operator<<(std::ostream& os, const _UNICODE_STRING& str)
 
 std::ostream& operator<<(std::ostream& os, POBJECT_ATTRIBUTES attr)
 {
+  if (!attr || !attr->ObjectName) {
+    return os << "<null>";
+  }
   return operator<<(os, *attr->ObjectName);
 }
 
@@ -514,11 +517,9 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
 
-  if (!callContext.active()) {
-    res = ::NtQueryInformationByName(ObjectAttributes, IoStatusBlock, FileInformation,
-                                     Length, FileInformationClass);
-    callContext.updateLastError();
-    return res;
+  if (!callContext.active() || ObjectAttributes == nullptr) {
+    return ::NtQueryInformationByName(ObjectAttributes, IoStatusBlock, FileInformation,
+                                      Length, FileInformationClass);
   }
 
   RedirectionInfo redir =
@@ -534,7 +535,7 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationByName(
 
     LOG_CALL()
         .PARAMWRAP(res)
-        .addParam("input_path", *ObjectAttributes->ObjectName)
+        .addParam("input_path", ObjectAttributes)
         .addParam("reroute_path", redir.path);
   } else {
     PRE_REALCALL
@@ -834,7 +835,9 @@ NTSTATUS WINAPI usvfs::hook_NtQueryAttributesFile(
   NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
-  // Why is the usual if (!callContext.active()... check missing?
+  if (!callContext.active() || ObjectAttributes == nullptr) {
+    return ::NtQueryAttributesFile(ObjectAttributes, FileInformation);
+  }
 
   UnicodeString inPath = CreateUnicodeString(ObjectAttributes);
 
@@ -866,7 +869,7 @@ NTSTATUS WINAPI usvfs::hook_NtQueryFullAttributesFile(
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
 
-  if (!callContext.active()) {
+  if (!callContext.active() || ObjectAttributes == nullptr) {
     return ::NtQueryFullAttributesFile(ObjectAttributes, FileInformation);
   }
 
