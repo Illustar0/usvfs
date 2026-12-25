@@ -538,6 +538,50 @@ TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
   EXPECT_EQ("physical", original);
 }
 
+TEST_F(NtCreateFileTest, FileOverwriteWithWriteDataTruncatesOnlyTheMappedFile)
+{
+  const auto path   = data / L"plugin.ini";
+  const auto target = mod / L"plugin.ini";
+  ASSERT_TRUE((std::ofstream(path) << "physical").good());
+  ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+  ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
+  usvfs::UnicodeString name(LR"(\??\)" + path.native());
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                               static_cast<PUNICODE_STRING>(name),
+                               OBJ_CASE_INSENSITIVE};
+  constexpr ULONG fileOverwrite   = 4;
+  constexpr ULONG fileOverwritten = 3;
+  IO_STATUS_BLOCK status{};
+  HANDLE file = nullptr;
+
+  const auto result = usvfs::hook_NtCreateFile(
+      &file, FILE_WRITE_DATA | SYNCHRONIZE, &attributes, &status, nullptr,
+      FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      fileOverwrite, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr,
+      0);
+  ASSERT_EQ(STATUS_SUCCESS, result);
+  opened.reset(file);
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  EXPECT_EQ(fileOverwritten, status.Information);
+  DWORD written = 0;
+  ASSERT_TRUE(::WriteFile(opened.get(), "new", 3, &written, nullptr));
+  EXPECT_EQ(3u, written);
+  opened.reset();
+
+  const auto expectFile = [](const test::path& filePath, std::string_view expected) {
+    SCOPED_TRACE(filePath.native());
+    EXPECT_EQ(expected.size(), std::filesystem::file_size(filePath));
+    const auto bytes = test::read_small_file(filePath);
+    EXPECT_EQ(expected, std::string(bytes.begin(), bytes.end()));
+  };
+  expectFile(target, "new");
+  expectFile(path, "physical");
+  const auto node = context->vfs().findNode(path.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(target.native(), node->target);
+  EXPECT_EQ(0, node->flags);
+}
+
 TEST_F(NtCreateFileTest, OpenIfWritesToCreateTargetAndOpenExistingReadsItBack)
 {
   const auto path   = data / L"created.ini";

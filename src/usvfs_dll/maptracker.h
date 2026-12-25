@@ -538,7 +538,7 @@ class CreateRerouter
 public:
   bool rerouteCreate(
       const HookContext::ConstPtr& context, const HookCallContext& callContext,
-      LPCWSTR lpFileName, DWORD& dwCreationDisposition, DWORD dwDesiredAccess,
+      LPCWSTR lpFileName, DWORD& dwCreationDisposition,
       LPSECURITY_ATTRIBUTES lpSecurityAttributes, bool nonDirectoryFile = false,
       const std::optional<shared::DosPath>& resolvedNtPath = std::nullopt)
   {
@@ -619,10 +619,6 @@ public:
       break;
 
     case TRUNCATE_EXISTING:
-      if ((dwDesiredAccess & GENERIC_WRITE) == 0) {
-        m_error = ERROR_INVALID_PARAMETER;
-        return false;
-      }
       if (isFile || m_isDir)
         open = Open::empty;
       break;
@@ -658,8 +654,7 @@ public:
                   LPCWSTR lpFileName, bool replaceExisting, const char* hookName)
   {
     DWORD disposition = replaceExisting ? CREATE_ALWAYS : CREATE_NEW;
-    if (!rerouteCreate(context, callContext, lpFileName, disposition, GENERIC_WRITE,
-                       nullptr)) {
+    if (!rerouteCreate(context, callContext, lpFileName, disposition, nullptr)) {
       spdlog::get("hooks")->info(
           "{} guaranteed failure, skipping original call: {}, replaceExisting={}, "
           "error={}",

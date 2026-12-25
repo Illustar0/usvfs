@@ -691,20 +691,10 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     break;
   }
 
-  DWORD convertedAccess = 0;
-  if ((DesiredAccess & FILE_GENERIC_READ) == FILE_GENERIC_READ)
-    convertedAccess |= GENERIC_READ;
-  if ((DesiredAccess & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE)
-    convertedAccess |= GENERIC_WRITE;
-  if ((DesiredAccess & FILE_GENERIC_EXECUTE) == FILE_GENERIC_EXECUTE)
-    convertedAccess |= GENERIC_EXECUTE;
-  if ((DesiredAccess & FILE_ALL_ACCESS) == FILE_ALL_ACCESS)
-    convertedAccess |= GENERIC_ALL;
-
   ULONG originalDisposition = CreateDisposition;
   CreateRerouter rerouter;
   if (rerouter.rerouteCreate(
-          READ_CONTEXT(), callContext, inPathW, convertedDisposition, convertedAccess,
+          READ_CONTEXT(), callContext, inPathW, convertedDisposition,
           (LPSECURITY_ATTRIBUTES)ObjectAttributes->SecurityDescriptor,
           (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0, dosPath)) {
     switch (convertedDisposition) {
