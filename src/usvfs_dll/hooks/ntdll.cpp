@@ -746,11 +746,13 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
           .PARAM(rerouter.error());
     }
   } else {
-    // make the original call to set up the proper errors and return statuses
+    RedirectionInfo redir = applyReroute(rerouter, inPath);
+    const AdjustedObjectAttributes adjustedAttributes(redir, ObjectAttributes);
+
     PRE_REALCALL
-    res = ::NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
-                         AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
-                         CreateOptions, EaBuffer, EaLength);
+    res = ::NtCreateFile(FileHandle, DesiredAccess, adjustedAttributes.get(),
+                         IoStatusBlock, AllocationSize, FileAttributes, ShareAccess,
+                         CreateDisposition, CreateOptions, EaBuffer, EaLength);
     POST_REALCALL
   }
 

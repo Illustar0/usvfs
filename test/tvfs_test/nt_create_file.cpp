@@ -538,6 +538,46 @@ TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
   EXPECT_EQ("physical", original);
 }
 
+TEST_F(NtCreateFileTest, FileCreateCollidesWithMappedFile)
+{
+  const auto path                     = data / L"plugin.ini";
+  const auto target                   = mod / L"plugin.ini";
+  constexpr std::string_view contents = "mapped file";
+  ASSERT_TRUE((std::ofstream(target) << contents).good());
+  ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
+
+  const auto result =
+      open(LR"(\??\)" + path.native(), fileCreate, FILE_NON_DIRECTORY_FILE);
+
+  EXPECT_EQ(STATUS_OBJECT_NAME_COLLISION, result);
+  EXPECT_TRUE(std::filesystem::is_empty(data));
+  EXPECT_EQ(contents.size(), std::filesystem::file_size(target));
+  const auto bytes = test::read_small_file(target);
+  EXPECT_EQ(contents, std::string(bytes.begin(), bytes.end()));
+  const auto node = context->vfs().findNode(path.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(target.native(), node->target);
+  EXPECT_EQ(0, node->flags);
+}
+
+TEST_F(NtCreateFileTest, FileCreateCollidesWithPureVirtualDirectory)
+{
+  const auto path   = data / L"virtual";
+  const auto target = mod.native() + L"\\";
+  ASSERT_TRUE(context->vfs().addDirectory(path.native(), target));
+
+  const auto result = open(LR"(\??\)" + path.native(), fileCreate, FILE_DIRECTORY_FILE);
+
+  EXPECT_EQ(STATUS_OBJECT_NAME_COLLISION, result);
+  EXPECT_TRUE(std::filesystem::is_empty(data));
+  EXPECT_TRUE(std::filesystem::is_directory(mod));
+  EXPECT_TRUE(std::filesystem::is_empty(mod));
+  const auto node = context->vfs().findNode(path.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(target, node->target);
+  EXPECT_EQ(usvfs::shared::VFS_FLAG_DIRECTORY, node->flags);
+}
+
 TEST_F(NtCreateFileTest, FileOverwriteWithWriteDataTruncatesOnlyTheMappedFile)
 {
   const auto path   = data / L"plugin.ini";
