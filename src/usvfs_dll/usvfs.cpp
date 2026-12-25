@@ -22,7 +22,6 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "hookmanager.h"
 #include "loghelpers.h"
 #include "maptracker.h"
-#include "redirectiontree.h"
 #include "usvfs_version.h"
 #include "usvfsparametersprivate.h"
 #include <dos_path.h>

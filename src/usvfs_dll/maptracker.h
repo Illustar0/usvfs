@@ -4,6 +4,7 @@
 #include "hookcallcontext.h"
 #include "hookcontext.h"
 #include "stringcast.h"
+#include "stringutils.h"
 
 #include <algorithm>
 #include <nt_case.h>

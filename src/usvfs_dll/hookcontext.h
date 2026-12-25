@@ -22,11 +22,11 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dllimport.h"
 #include "recursive_shared_lock.h"
-#include "redirectiontree.h"
 #include <exceptionex.h>
 #include <shared_memory.h>
 #include <usvfsparameters.h>
 #include <usvfsparametersprivate.h>
+#include <vfs_namespace.h>
 #include <winapi.h>
 
 #include <atomic>
@@ -90,7 +90,6 @@ public:
 
   shared::VfsNamespace& vfs() { return m_vfs; }
   const shared::VfsNamespace& vfs() const { return m_vfs; }
-  RedirectionTreeContainer& redirectionTable() { return m_compatibilityTable; }
 
   /**
    * @return the parameters passed in on dll initialisation
@@ -162,7 +161,6 @@ private:
   shared::SharedMemoryT m_ConfigurationSHM;
   SharedParameters* m_Parameters{nullptr};
   mutable shared::VfsNamespace m_vfs;
-  RedirectionTreeContainer m_compatibilityTable{m_vfs};
 
   mutable std::map<DataIDT, boost::any> m_CustomData;
 
