@@ -102,11 +102,16 @@ RedirectionInfo applyReroute(const usvfs::HookContext::ConstPtr& context,
     return {inPath, false};
   }
 
-  const auto node = context->vfs().findNode(usvfs::treeKeyOf(path->localDrivePath()));
-  if (!node || (node->flags & ush::VFS_FLAG_DUMMY) || node->target.empty()) {
-    return {inPath, false};
+  const auto key = usvfs::treeKeyOf(path->localDrivePath());
+  auto target    = context->vfs().findTombstone(key);
+  if (!target) {
+    auto node = context->vfs().findNode(key);
+    if (!node || (node->flags & ush::VFS_FLAG_DUMMY) || node->target.empty()) {
+      return {inPath, false};
+    }
+    target = std::move(node->target);
   }
-  if (const auto reroutedPath = ush::DosPath::fromFullPath(node->target)) {
+  if (const auto reroutedPath = ush::DosPath::fromFullPath(*target)) {
     return {reroutedPath->ntPath(), true};
   }
   return {inPath, false};

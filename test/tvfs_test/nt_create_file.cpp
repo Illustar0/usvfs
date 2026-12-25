@@ -292,6 +292,36 @@ TEST_P(LocalAdminShareTest, FileNameInformationKeepsTheVirtualShareName)
 INSTANTIATE_TEST_SUITE_P(Loopback, LocalAdminShareTest,
                          testing::Values(L"localhost", L"127.0.0.1"));
 
+void expectMissingNtFile(const std::wstring& ntPath)
+{
+  usvfs::UnicodeString name(ntPath);
+  OBJECT_ATTRIBUTES attributes{sizeof(attributes), nullptr,
+                               static_cast<PUNICODE_STRING>(name),
+                               OBJ_CASE_INSENSITIVE};
+  HANDLE file = nullptr;
+  IO_STATUS_BLOCK status{};
+  const auto result =
+      usvfs::hook_NtOpenFile(&file, FILE_GENERIC_READ, &attributes, &status,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  if (result >= 0) {
+    usvfs::hook_NtClose(file);
+  }
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, result);
+
+  FILE_BASIC_INFORMATION basic{};
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND,
+            usvfs::hook_NtQueryAttributesFile(&attributes, &basic));
+  FILE_NETWORK_OPEN_INFORMATION full{};
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND,
+            usvfs::hook_NtQueryFullAttributesFile(&attributes, &full));
+  constexpr auto fileStatInformation = static_cast<FILE_INFORMATION_CLASS>(68);
+  FILE_STAT_INFORMATION stat{};
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND,
+            usvfs::hook_NtQueryInformationByName(&attributes, &status, &stat,
+                                                 sizeof(stat), fileStatInformation));
+}
+
 TEST_F(NtCreateFileTest, DeletedMappingHidesPhysicalNamesake)
 {
   const auto path   = data / L"deleted.ini";
@@ -301,7 +331,9 @@ TEST_F(NtCreateFileTest, DeletedMappingHidesPhysicalNamesake)
   ASSERT_TRUE(context->vfs().addFile(path.native(), target.native()));
   ASSERT_TRUE(usvfs::hook_DeleteFileW(path.c_str()));
   ASSERT_TRUE(std::filesystem::exists(path));
-  EXPECT_LT(open(LR"(\??\)" + path.native()), 0);
+  const auto ntPath = LR"(\??\)" + path.native();
+  EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, open(ntPath));
+  expectMissingNtFile(ntPath);
 }
 
 TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
@@ -321,6 +353,8 @@ TEST_F(NtCreateFileTest, RemoteDeletionHidesPhysicalFileAndRecreatesInOverwrite)
       defaultUsvfsParams()->instanceName, publication.generation);
   ASSERT_TRUE(std::filesystem::remove(target));
   ASSERT_TRUE(other.removeWithTombstone(path.native(), target.native()));
+  ASSERT_TRUE(std::filesystem::exists(path));
+  expectMissingNtFile(ntPath);
 
   const DWORD attributes = usvfs::hook_GetFileAttributesW(path.c_str());
   const DWORD error      = ::GetLastError();
