@@ -574,6 +574,22 @@ struct MaterializedDelta::State
     return current;
   }
 
+  const OverlayNode* overlayAt(std::wstring_view path) const
+  {
+    const auto* node = &root;
+    VfsPathComponents parts(path);
+    for (auto name = parts.next(); !name.empty(); name = parts.next()) {
+      if (node->explicitOverlay && !(node->flags & VFS_FLAG_DIRECTORY)) {
+        return nullptr;
+      }
+      node = node->child(name);
+      if (!node) {
+        return nullptr;
+      }
+    }
+    return node;
+  }
+
   // A removed subtree must not resurface when a later upsert recreates only
   // one descendant. Its implicit parent keeps the old base branch hidden.
   OverlayNode* ensurePath(std::wstring_view path, const BaseSnapshotView* base,
@@ -829,27 +845,21 @@ MaterializedDelta::resolveCreateTarget(std::wstring_view path,
   return result;
 }
 
-std::optional<std::vector<DecodedChildEntry>>
-MaterializedDelta::listDirectoryChildren(std::wstring_view path,
-                                         const BaseSnapshotView* base) const
+static std::vector<DecodedChildEntry> collectChildren(const EffectiveNode& dir,
+                                                      const BaseSnapshotView* base)
 {
-  std::shared_lock lock(m_state->mutex);
-  const auto dir = m_state->lookup(path, base);
-  if (!dir || !(dir->flags & VFS_FLAG_DIRECTORY)) {
-    return std::nullopt;
-  }
   std::vector<DecodedChildEntry> entries;
-  if (dir->baseId) {
-    base->forEachChild(dir->baseId, [&](uint32_t id, const DecodedBaseNode& child) {
-      const auto* overlay = dir->overlay ? dir->overlay->child(child.name) : nullptr;
+  if (dir.baseId) {
+    base->forEachChild(dir.baseId, [&](uint32_t id, const DecodedBaseNode& child) {
+      const auto* overlay = dir.overlay ? dir.overlay->child(child.name) : nullptr;
       if (const auto merged = mergeNode(overlay, base, id)) {
         entries.push_back(merged->copy());
       }
     });
   }
-  if (dir->overlay) {
-    for (const auto& [name, child] : dir->overlay->children) {
-      if (!child->removed && !baseChild(base, dir->baseId, name)) {
+  if (dir.overlay) {
+    for (const auto& [name, child] : dir.overlay->children) {
+      if (!child->removed && !baseChild(base, dir.baseId, name)) {
         entries.push_back({child->name, child->target, child->flags});
       }
     }
@@ -860,21 +870,50 @@ MaterializedDelta::listDirectoryChildren(std::wstring_view path,
   return entries;
 }
 
+std::optional<std::vector<DecodedChildEntry>>
+MaterializedDelta::listDirectoryChildren(std::wstring_view path,
+                                         const BaseSnapshotView* base) const
+{
+  std::shared_lock lock(m_state->mutex);
+  const auto dir = m_state->lookup(path, base);
+  if (!dir || !(dir->flags & VFS_FLAG_DIRECTORY)) {
+    return std::nullopt;
+  }
+  return collectChildren(*dir, base);
+}
+
+std::optional<DirectorySnapshot>
+MaterializedDelta::snapshotDirectory(std::wstring_view path,
+                                     const BaseSnapshotView* base) const
+{
+  std::shared_lock lock(m_state->mutex);
+  const auto dir = m_state->lookup(path, base);
+  if (dir && !(dir->flags & VFS_FLAG_DIRECTORY)) {
+    return std::nullopt;
+  }
+  DirectorySnapshot snapshot;
+  if (dir) {
+    snapshot.children = collectChildren(*dir, base);
+  }
+  const auto* overlay = dir ? dir->overlay : m_state->overlayAt(path);
+  if (overlay) {
+    for (const auto& [name, child] : overlay->children) {
+      if (child->deletionSequence) {
+        snapshot.tombstones.push_back(name);
+      }
+    }
+  }
+  if (!dir && snapshot.tombstones.empty()) {
+    return std::nullopt;
+  }
+  return snapshot;
+}
+
 std::optional<Tombstone> MaterializedDelta::findTombstone(std::wstring_view path) const
 {
   std::shared_lock lock(m_state->mutex);
-  const auto* node = &m_state->root;
-  VfsPathComponents parts(path);
-  for (auto name = parts.next(); !name.empty(); name = parts.next()) {
-    if (node->explicitOverlay && !(node->flags & VFS_FLAG_DIRECTORY)) {
-      return std::nullopt;
-    }
-    node = node->child(name);
-    if (!node) {
-      return std::nullopt;
-    }
-  }
-  if (!node->deletionSequence) {
+  const auto* node = m_state->overlayAt(path);
+  if (!node || !node->deletionSequence) {
     return std::nullopt;
   }
   return Tombstone{node->tombstoneTarget, node->deletionSequence};

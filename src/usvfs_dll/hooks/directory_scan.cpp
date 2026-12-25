@@ -1048,18 +1048,6 @@ private:
 // running while the DLL unloads do not touch a destroyed registry.
 DirectoryScans& directoryScans = *new DirectoryScans;
 
-// Own the names and targets so the scan can outlive the namespace read lock.
-struct TreeDirectorySnapshot
-{
-  struct Child
-  {
-    std::wstring name;
-    std::wstring linkTarget;
-  };
-
-  std::vector<Child> children;
-};
-
 // Returns the path of a directory in the redirection tree for the NT path the hooks
 // track, or nothing for one that names no path the tree holds, such as a name relative
 // to a handle the hooks do not track.
@@ -1090,30 +1078,10 @@ bool isInRedirectionTree(const UnicodeString& dirName)
   return READ_CONTEXT()->vfs().findNode(key).has_value();
 }
 
-// Only mapped children participate in virtual matching. Physical entries for
-// dummy parents still come from the regular directory scan.
-std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const ush::DosPath& treePath)
-{
-  using usvfs::HookContext;
-  const auto key = usvfs::treeKeyOf(treePath);
-  auto entries   = READ_CONTEXT()->vfs().listDirectoryChildren(key);
-  if (!entries) {
-    return std::nullopt;
-  }
-  TreeDirectorySnapshot snapshot;
-  snapshot.children.reserve(entries->size());
-  for (auto& entry : *entries) {
-    if (!entry.target.empty() && !(entry.flags & ush::VFS_FLAG_DUMMY)) {
-      snapshot.children.push_back({std::move(entry.name), std::move(entry.target)});
-    }
-  }
-  return snapshot;
-}
-
 // Returns the virtual entries of a directory that match a pattern, all of them
 // without one.
 std::vector<VirtualMatch>
-gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
+gatherVirtualEntries(const ush::DirectorySnapshot& snapshot,
                      const std::optional<std::wstring>& pattern)
 {
   std::vector<VirtualMatch> matches;
@@ -1131,7 +1099,10 @@ gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
     RtlUpcaseUnicodeString(&expression, &source, FALSE);
   }
 
-  for (const TreeDirectorySnapshot::Child& child : snapshot.children) {
+  for (const auto& child : snapshot.children) {
+    if (child.target.empty() || (child.flags & ush::VFS_FLAG_DUMMY)) {
+      continue;
+    }
     const auto& vName = child.name;
     if (upcasedPattern) {
       UNICODE_STRING name{static_cast<USHORT>(vName.size() * sizeof(WCHAR)),
@@ -1142,7 +1113,7 @@ gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
       }
     }
 
-    matches.push_back({child.linkTarget, vName});
+    matches.push_back({child.target, vName});
   }
   return matches;
 }
@@ -1246,7 +1217,9 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
   if (!treePath) {
     return;
   }
-  const auto snapshot = snapshotTreeDirectory(*treePath);
+  using usvfs::HookContext;
+  const auto key = usvfs::treeKeyOf(*treePath);
+  auto snapshot  = READ_CONTEXT()->vfs().snapshotDirectory(key);
   // The open hook reroutes only a directory in the tree, so the caller's handle of any
   // other is the physical directory, which has no virtual entries to add. Checked
   // before the handle, so that the scan of such a directory, as most are, makes no
@@ -1285,8 +1258,12 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
   // other use of it
   m_regular.emplace(
       regularSource.isDotsOnly, m_pattern,
-      [this] {
-        return m_virtual.names();
+      [this, tombstones = std::move(snapshot->tombstones)] {
+        auto names = m_virtual.names();
+        for (const auto& name : tombstones) {
+          names.insert(name);
+        }
+        return names;
       },
       query.isRestart());
   m_virtual = VirtualEntryReader(matches);

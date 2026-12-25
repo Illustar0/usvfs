@@ -26,8 +26,10 @@
 
 #include <hookcontext.h>
 #include <hooks/directory_records.h>
+#include <hooks/kernel32.h>
 #include <hooks/ntdll.h>
 #include <unicodestring.h>
+#include <usvfsparametersprivate.h>
 
 #include <gtest/gtest.h>
 #include <test_helpers.h>
@@ -1489,6 +1491,120 @@ protected:
     EXPECT_EQ(size, record->EndOfFile.QuadPart);
   }
 };
+
+class DeletedEntryListingTest : public MixedSourceListingTest
+{
+protected:
+  const test::path deleted = data / L"entry_deleted.txt";
+  const test::path target  = source / L"mapped.txt";
+  const test::path keep    = data / L"entry_keep.txt";
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(MixedSourceListingTest::SetUp());
+    ASSERT_TRUE((std::ofstream(deleted) << "physical").good());
+    ASSERT_TRUE((std::ofstream(keep) << "keep").good());
+  }
+
+  void mapFile()
+  {
+    ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+    ASSERT_TRUE(context->vfs().addFile(deleted.native(), target.native()));
+  }
+
+  void openListing()
+  {
+    const HANDLE handle = openHookedDirectory(data);
+    ASSERT_NE(INVALID_HANDLE_VALUE, handle);
+    directory.reset(handle);
+  }
+
+  void expectHiddenUntilRemapped()
+  {
+    ASSERT_TRUE(std::filesystem::exists(deleted));
+    ASSERT_NO_FATAL_FAILURE(openListing());
+    ASSERT_NO_FATAL_FAILURE(
+        expectEntry(L"entry_keep.txt", ::GetFileAttributesW(keep.c_str()), 4));
+    EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+
+    IO_STATUS_BLOCK status{};
+    ASSERT_EQ(STATUS_SUCCESS, usvfs::hook_NtQueryDirectoryFileEx(
+                                  directory.get(), nullptr, nullptr, nullptr, &status,
+                                  buffer, sizeof(buffer), FileDirectoryInformation,
+                                  SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY, nullptr));
+    const auto* record = reinterpret_cast<const FILE_DIRECTORY_INFORMATION*>(buffer);
+    EXPECT_EQ(
+        L"entry_keep.txt",
+        std::wstring_view(record->FileName, record->FileNameLength / sizeof(WCHAR)));
+    EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+
+    pattern = L"*";
+    ASSERT_NO_FATAL_FAILURE(openListing());
+    std::vector<std::wstring> names;
+    for (size_t index = 0; index < 4; ++index) {
+      const auto result = next();
+      if (result == STATUS_NO_MORE_FILES) {
+        break;
+      }
+      ASSERT_EQ(STATUS_SUCCESS, result);
+      const std::wstring_view name(record->FileName,
+                                   record->FileNameLength / sizeof(WCHAR));
+      if (name != L"." && name != L"..") {
+        names.emplace_back(name);
+      }
+    }
+    EXPECT_EQ(std::vector<std::wstring>{L"entry_keep.txt"}, names);
+
+    pattern = L"entry_deleted.txt";
+    ASSERT_NO_FATAL_FAILURE(openListing());
+    EXPECT_EQ(STATUS_NO_SUCH_FILE, next());
+    ASSERT_NO_FATAL_FAILURE(mapFile());
+    ASSERT_NO_FATAL_FAILURE(openListing());
+    ASSERT_NO_FATAL_FAILURE(
+        expectEntry(L"entry_deleted.txt", ::GetFileAttributesW(target.c_str()), 6));
+    EXPECT_EQ(STATUS_NO_MORE_FILES, next());
+  }
+};
+
+TEST_F(DeletedEntryListingTest, DeletingTheOnlyStagedMappingHidesItsPhysicalNamesake)
+{
+  ASSERT_NO_FATAL_FAILURE(mapFile());
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(deleted.c_str()));
+  ASSERT_NO_FATAL_FAILURE(expectHiddenUntilRemapped());
+}
+
+TEST_F(DeletedEntryListingTest, RemoteDeletionUnderCreateTargetHidesPhysicalNamesake)
+{
+  const auto overwrite = temporary.root / L"Overwrite";
+  ASSERT_TRUE(std::filesystem::create_directory(overwrite));
+  ASSERT_TRUE(context->vfs().addDirectory(data.native(), overwrite.native() + L"\\",
+                                          usvfs::shared::VFS_FLAG_CREATETARGET));
+  ASSERT_NO_FATAL_FAILURE(mapFile());
+  const auto publication = context->vfs().ensurePublished();
+  auto other             = usvfs::shared::VfsNamespace::openAttached(
+      defaultUsvfsParams()->instanceName, publication.generation);
+  ASSERT_TRUE(std::filesystem::remove(target));
+  ASSERT_TRUE(other.removeWithTombstone(deleted.native(), target.native()));
+  ASSERT_NO_FATAL_FAILURE(expectHiddenUntilRemapped());
+}
+
+TEST_F(DeletedEntryListingTest, StagedPhysicalDeletionNeedsNoMappedDirectoryNode)
+{
+  ASSERT_TRUE(context->vfs().addDirectory(temporary.root.native(), source.native(),
+                                          usvfs::shared::VFS_FLAG_CREATETARGET));
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(deleted.c_str()));
+  ASSERT_TRUE((std::ofstream(deleted) << "physical").good());
+  ASSERT_NO_FATAL_FAILURE(expectHiddenUntilRemapped());
+}
+
+TEST_F(DeletedEntryListingTest, RemovedParentStillHidesDeletedChildren)
+{
+  ASSERT_NO_FATAL_FAILURE(mapFile());
+  context->vfs().ensurePublished();
+  ASSERT_TRUE(usvfs::hook_DeleteFileW(deleted.c_str()));
+  ASSERT_TRUE(context->vfs().removeMapping(data.native()));
+  ASSERT_NO_FATAL_FAILURE(expectHiddenUntilRemapped());
+}
 
 class LocalAdminShareListingTest : public MixedSourceListingTest,
                                    public testing::WithParamInterface<const wchar_t*>

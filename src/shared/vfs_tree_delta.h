@@ -86,6 +86,12 @@ struct DecodedChildEntry
   VfsNodeFlags flags;
 };
 
+struct DirectorySnapshot
+{
+  std::vector<DecodedChildEntry> children;
+  std::vector<std::wstring> tombstones;
+};
+
 struct Tombstone
 {
   std::wstring target;
@@ -116,6 +122,8 @@ public:
   std::optional<std::vector<DecodedChildEntry>>
   listDirectoryChildren(std::wstring_view dirPath,
                         const BaseSnapshotView* base = nullptr) const;
+  std::optional<DirectorySnapshot>
+  snapshotDirectory(std::wstring_view path, const BaseSnapshotView* base) const;
   std::optional<Tombstone> findTombstone(std::wstring_view virtualPath) const;
   std::optional<std::wstring> findInverse(std::wstring_view physicalSource,
                                           const BaseSnapshotView* base = nullptr) const;

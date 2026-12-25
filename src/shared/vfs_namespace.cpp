@@ -131,13 +131,15 @@ const BaseSnapshotView* VfsNamespace::base() const noexcept
 
 const MaterializedDelta* VfsNamespace::overlay() const
 {
-  if (!m_delta->committedSeq()) {
-    return nullptr;
-  }
+  return m_delta->committedSeq() ? &replayedDelta() : nullptr;
+}
+
+const MaterializedDelta& VfsNamespace::replayedDelta() const
+{
   if (!m_materialized->replay(base())) {
     throw std::runtime_error("cannot replay VFS delta " + m_publication.deltaShmPrefix);
   }
-  return m_materialized.get();
+  return *m_materialized;
 }
 
 std::optional<DecodedChildEntry> VfsNamespace::lookup(std::wstring_view path) const
@@ -283,6 +285,38 @@ VfsNamespace::listDirectoryChildren(std::wstring_view path) const
 {
   std::shared_lock lock(m_mutex);
   return childrenOf(path);
+}
+
+std::optional<DirectorySnapshot>
+VfsNamespace::snapshotDirectory(std::wstring_view path) const
+{
+  std::shared_lock lock(m_mutex);
+  if (m_frozen) {
+    return replayedDelta().snapshotDirectory(path, base());
+  }
+  DirectorySnapshot snapshot;
+  auto children = childrenOf(path);
+  if (children) {
+    snapshot.children = std::move(*children);
+  } else if (m_tombstones.empty() || m_staging.findNode(path)) {
+    return std::nullopt;
+  }
+  if (!m_tombstones.empty()) {
+    const auto prefix = childPath(normalizeVfsPathKey(path), {});
+    for (const auto& [key, tombstone] : m_tombstones) {
+      if (!ntCiStartsWith(key, prefix)) {
+        continue;
+      }
+      const auto name = std::wstring_view(key).substr(prefix.size());
+      if (!name.empty() && name.find(L'\\') == std::wstring_view::npos) {
+        snapshot.tombstones.emplace_back(name);
+      }
+    }
+  }
+  if (!children && snapshot.tombstones.empty()) {
+    return std::nullopt;
+  }
+  return snapshot;
 }
 
 bool VfsNamespace::mergeDirectory(const ScannedDirectory& directory, bool createTarget)

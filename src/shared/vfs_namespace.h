@@ -70,6 +70,7 @@ public:
   std::optional<std::wstring> resolveCreateTarget(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
   listDirectoryChildren(std::wstring_view path) const;
+  std::optional<DirectorySnapshot> snapshotDirectory(std::wstring_view path) const;
 
   void dumpTree(std::ostream& output) const;
   std::string shmName() const;
@@ -82,6 +83,7 @@ private:
   VfsPublication names(uint32_t generation) const;
   const BaseSnapshotView* base() const noexcept;
   const MaterializedDelta* overlay() const;
+  const MaterializedDelta& replayedDelta() const;
   std::optional<DecodedChildEntry> lookup(std::wstring_view path) const;
   std::optional<std::wstring> localTombstone(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
