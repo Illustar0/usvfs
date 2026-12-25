@@ -396,77 +396,50 @@ DLLEXPORT NTSTATUS WINAPI usvfs::hook_NtQueryInformationFile(
   NTSTATUS res = STATUS_UNEXPECTED_IO_ERROR;
 
   HOOK_START_GROUP(MutExHookGroup::FILE_ATTRIBUTES)
-  if (!callContext.active()) {
+  const bool isAllInformation = FileInformationClass == FileAllInformation;
+  const ULONG minimumLength =
+      isAllInformation ? sizeof(FILE_ALL_INFORMATION) : sizeof(FILE_NAME_INFORMATION);
+  if (!callContext.active() || Length < minimumLength ||
+      (!isAllInformation && FileInformationClass != FileNameInformation &&
+       FileInformationClass != FileNormalizedNameInformation)) {
     return ::NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
                                     FileInformationClass);
   }
 
+  const auto trackerInfo = ntdllHandleTracker.lookup(FileHandle);
+  const auto redir       = applyReroute(READ_CONTEXT(), callContext, trackerInfo);
+  const std::wstring_view trackedName(static_cast<LPCWSTR>(trackerInfo),
+                                      trackerInfo.size());
+  const auto path = redir.redirected ? ush::DosPath::fromNt(trackedName) : std::nullopt;
+  const auto name = path ? path->deviceRelativePath() : std::wstring_view{};
+  const ULONG prefixStructLength =
+      isAllInformation ? offsetof(FILE_ALL_INFORMATION, NameInformation.FileName)
+                       : offsetof(FILE_NAME_INFORMATION, FileName);
+  const auto nameBytes = static_cast<ULONG>(name.size() * sizeof(WCHAR));
+
+  // A longer physical name must not overwrite the caller's bytes past the virtual name.
+  const ULONG queryLength =
+      path ? std::clamp(prefixStructLength + nameBytes, minimumLength, Length) : Length;
   PRE_REALCALL
-  res = ::NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
-                                 FileInformationClass);
+  res = ::NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation,
+                                 queryLength, FileInformationClass);
   POST_REALCALL
 
-  // we handle both SUCCESS and BUFFER_OVERFLOW since the fixed name might be
-  // smaller than the original one
-  //
-  // we do not handle STATUS_INFO_LENGTH_MISMATCH because this is only returned if
-  // the length is too small to old the structure itself (regardless of the name)
-  //
-  // TODO: currently, this does not handle STATUS_BUFFER_OVERLOW for ALL information
-  // because most of the structures would need to be manually filled, which is very
-  // complicated - this should not pose huge issue
-  //
-  if (((res == STATUS_SUCCESS || res == STATUS_BUFFER_OVERFLOW) &&
-       (FileInformationClass == FileNameInformation ||
-        FileInformationClass == FileNormalizedNameInformation)) ||
-      (res == STATUS_SUCCESS && FileInformationClass == FileAllInformation)) {
+  // NT supplies the fixed fields of FileAllInformation even on name overflow.
+  if (res == STATUS_SUCCESS || res == STATUS_BUFFER_OVERFLOW) {
+    auto* info =
+        isAllInformation
+            ? &static_cast<FILE_ALL_INFORMATION*>(FileInformation)->NameInformation
+            : static_cast<FILE_NAME_INFORMATION*>(FileInformation);
+    if (path) {
+      const size_t capacity = (Length - prefixStructLength) / sizeof(WCHAR);
+      const auto copied     = std::min(name.size(), capacity);
+      info->FileNameLength  = nameBytes;
+      wmemcpy(info->FileName, name.data(), copied);
 
-    const auto trackerInfo = ntdllHandleTracker.lookup(FileHandle);
-    const auto redir       = applyReroute(READ_CONTEXT(), callContext, trackerInfo);
-
-    // TODO: difference between FileNameInformation and FileNormalizedNameInformation
-
-    // maximum length in bytes - the required length is
-    // - for ALL, 100 + the number of bytes in the name (not account for null character)
-    // - for NAME, 4 + the number of bytes in the name (not accounting for null
-    // character)
-    //
-    // it is close to the sizeof the structure + the number of bytes in the name, except
-    // for the alignment that gives us a bit more space
-    //
-    ULONG prefixStructLength;
-    FILE_NAME_INFORMATION* info;
-    if (FileInformationClass == FileAllInformation) {
-      info = &reinterpret_cast<FILE_ALL_INFORMATION*>(FileInformation)->NameInformation;
-      prefixStructLength = sizeof(FILE_ALL_INFORMATION) - 4;
-    } else {
-      info               = reinterpret_cast<FILE_NAME_INFORMATION*>(FileInformation);
-      prefixStructLength = sizeof(FILE_NAME_INFORMATION) - 4;
-    }
-
-    if (redir.redirected) {
-      const auto path = ush::DosPath::fromNt(
-          std::wstring_view(static_cast<LPCWSTR>(trackerInfo), trackerInfo.size()));
-      if (!path) {
-        return res;
-      }
-      const auto name           = path->deviceRelativePath();
-      const auto nameBytes      = name.size() * sizeof(WCHAR);
-      const auto requiredLength = prefixStructLength + nameBytes;
-      if (Length < requiredLength) {
-        res = STATUS_BUFFER_OVERFLOW;
-      } else {
-        // not using SetInfoFilename because the length is not set and we do not need to
-        // 0-out the memory here
-        info->FileNameLength = static_cast<ULONG>(nameBytes);
-        wmemcpy(info->FileName, name.data(), name.size());
-        res = STATUS_SUCCESS;
-
-        // update status block, Information is the number of bytes written, basically
-        // the required length
-        IoStatusBlock->Status      = STATUS_SUCCESS;
-        IoStatusBlock->Information = static_cast<ULONG_PTR>(requiredLength);
-      }
+      res = copied < name.size() ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+      IoStatusBlock->Status      = res;
+      IoStatusBlock->Information = prefixStructLength + copied * sizeof(WCHAR);
     }
 
     LOG_CALL()

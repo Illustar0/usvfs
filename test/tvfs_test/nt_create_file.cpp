@@ -19,6 +19,7 @@
 
 #include "tvfs_test.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <fstream>
 #include <hookcontext.h>
@@ -205,6 +206,166 @@ TEST_F(NtCreateFileTest, NameQueriesReportTheDeviceRelativeUncPath)
     EXPECT_EQ(expected,
               std::wstring_view(info->FileName, info->FileNameLength / sizeof(WCHAR)));
   }
+}
+
+struct NameQueryCase
+{
+  FILE_INFORMATION_CLASS infoClass;
+  const wchar_t* physicalName;
+  const wchar_t* virtualName;
+  const char* boundary;
+  ULONG header;
+  bool includeName;
+  int adjustment;
+
+  ULONG length(ULONG nameBytes) const
+  {
+    return header + (includeName ? nameBytes : 0) + adjustment;
+  }
+};
+
+class VirtualNameQueryTest : public NtCreateFileTest,
+                             public testing::WithParamInterface<NameQueryCase>
+{
+protected:
+  using Buffer = std::array<std::byte, 1024>;
+
+  void useTargetMetadata(Buffer& expected, ULONG length)
+  {
+    if (GetParam().infoClass != FileAllInformation ||
+        length < sizeof(FILE_ALL_INFORMATION)) {
+      return;
+    }
+    alignas(FILE_ALL_INFORMATION) Buffer target;
+    target.fill(std::byte{0xcc});
+    IO_STATUS_BLOCK status{};
+    const auto result =
+        ::NtQueryInformationFile(opened.get(), &status, target.data(),
+                                 static_cast<ULONG>(target.size()), FileAllInformation);
+    ASSERT_EQ(STATUS_SUCCESS, result);
+    const auto* all = reinterpret_cast<const FILE_ALL_INFORMATION*>(target.data());
+    ASSERT_EQ(6, all->StandardInformation.EndOfFile.QuadPart);
+    std::copy_n(target.begin(), offsetof(FILE_ALL_INFORMATION, NameInformation),
+                expected.begin());
+  }
+};
+
+TEST_P(VirtualNameQueryTest, MatchesNativeNameAndPreservesTargetMetadata)
+{
+  const auto& query = GetParam();
+  const auto mapped = data / query.virtualName;
+  const auto target = mod / query.physicalName;
+  ASSERT_TRUE((std::ofstream(mapped) << "reference").good());
+  ASSERT_TRUE((std::ofstream(target) << "mapped").good());
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\)" + mapped.native()));
+  auto reference = std::move(opened);
+  ASSERT_TRUE(reference);
+  ASSERT_TRUE(context->vfs().addFile(mapped.native(), target.native()));
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\)" + mapped.native()));
+  ASSERT_TRUE(opened);
+
+  const auto relative = L"\\" + mapped.relative_path().wstring();
+  const auto length = query.length(static_cast<ULONG>(relative.size() * sizeof(WCHAR)));
+  alignas(FILE_ALL_INFORMATION) Buffer expected, actual;
+  ASSERT_LT(length, expected.size());
+  expected.fill(std::byte{0xcc});
+  actual.fill(std::byte{0xcc});
+  IO_STATUS_BLOCK nativeStatus{STATUS_UNEXPECTED_IO_ERROR, 123};
+  IO_STATUS_BLOCK status  = nativeStatus;
+  const auto nativeResult = ::NtQueryInformationFile(
+      reference.get(), &nativeStatus, expected.data(), length, query.infoClass);
+  ASSERT_NO_FATAL_FAILURE(useTargetMetadata(expected, length));
+
+  const auto result = usvfs::hook_NtQueryInformationFile(
+      opened.get(), &status, actual.data(), length, query.infoClass);
+
+  EXPECT_EQ(nativeResult, result);
+  EXPECT_EQ(nativeStatus.Status, status.Status);
+  EXPECT_EQ(nativeStatus.Information, status.Information);
+  const auto mismatch = std::ranges::mismatch(expected, actual);
+  EXPECT_EQ(expected.end(), mismatch.in1)
+      << "First differing byte at offset " << mismatch.in1 - expected.begin();
+}
+
+auto nameQueryCases(FILE_INFORMATION_CLASS infoClass, const wchar_t* physicalName,
+                    const wchar_t* virtualName)
+{
+  const ULONG header = infoClass == FileAllInformation
+                           ? offsetof(FILE_ALL_INFORMATION, NameInformation.FileName)
+                           : offsetof(FILE_NAME_INFORMATION, FileName);
+
+  const auto fromHeader = [=](const char* boundary, int bytes) {
+    return NameQueryCase{infoClass, physicalName, virtualName, boundary,
+                         header,    false,        bytes};
+  };
+  const auto fromRequired = [=](const char* boundary, int bytes) {
+    return NameQueryCase{infoClass, physicalName, virtualName, boundary,
+                         header,    true,         bytes};
+  };
+  return testing::Values(fromHeader("BelowHeader", -1), fromHeader("ZeroNameBytes", 0),
+                         fromHeader("OneNameByte", 1), fromHeader("ThreeNameBytes", 3),
+                         fromHeader("FourNameBytes", 4), fromHeader("FiveNameBytes", 5),
+                         fromRequired("OneByteShort", -1), fromRequired("ExactFit", 0),
+                         fromRequired("ExtraSpace", 32));
+}
+
+std::string nameQueryBoundary(const testing::TestParamInfo<NameQueryCase>& info)
+{
+  return info.param.boundary;
+}
+
+constexpr auto shortName = L"a.ini";
+constexpr auto longName  = L"a-much-longer-virtual-or-physical-file-name.ini";
+INSTANTIATE_TEST_SUITE_P(ShortPhysicalToLongVirtualName, VirtualNameQueryTest,
+                         nameQueryCases(FileNameInformation, shortName, longName),
+                         nameQueryBoundary);
+INSTANTIATE_TEST_SUITE_P(ShortPhysicalToLongVirtualNormalized, VirtualNameQueryTest,
+                         nameQueryCases(FileNormalizedNameInformation, shortName,
+                                        longName),
+                         nameQueryBoundary);
+INSTANTIATE_TEST_SUITE_P(ShortPhysicalToLongVirtualAll, VirtualNameQueryTest,
+                         nameQueryCases(FileAllInformation, shortName, longName),
+                         nameQueryBoundary);
+INSTANTIATE_TEST_SUITE_P(LongPhysicalToShortVirtualName, VirtualNameQueryTest,
+                         nameQueryCases(FileNameInformation, longName, shortName),
+                         nameQueryBoundary);
+INSTANTIATE_TEST_SUITE_P(LongPhysicalToShortVirtualNormalized, VirtualNameQueryTest,
+                         nameQueryCases(FileNormalizedNameInformation, longName,
+                                        shortName),
+                         nameQueryBoundary);
+INSTANTIATE_TEST_SUITE_P(LongPhysicalToShortVirtualAll, VirtualNameQueryTest,
+                         nameQueryCases(FileAllInformation, longName, shortName),
+                         nameQueryBoundary);
+
+TEST_F(NtCreateFileTest, RetryWithReportedNameLengthFitsTheVirtualPathExactly)
+{
+  const auto target = mod / L"a.ini";
+  const auto mapped = data / L"a-much-longer-virtual-file-name.ini";
+  ASSERT_TRUE(std::ofstream(target).good());
+  ASSERT_TRUE(context->vfs().addFile(mapped.native(), target.native()));
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\)" + mapped.native()));
+  ASSERT_TRUE(opened);
+  const auto expected   = L"\\" + mapped.relative_path().wstring();
+  constexpr auto header = offsetof(FILE_NAME_INFORMATION, FileName);
+  FILE_NAME_INFORMATION first{};
+  IO_STATUS_BLOCK status{};
+  ASSERT_EQ(STATUS_BUFFER_OVERFLOW,
+            usvfs::hook_NtQueryInformationFile(opened.get(), &status, &first,
+                                               sizeof(first), FileNameInformation));
+  ASSERT_EQ(expected.size() * sizeof(WCHAR), first.FileNameLength);
+  std::vector<std::byte> buffer(header + first.FileNameLength);
+
+  const auto result = usvfs::hook_NtQueryInformationFile(
+      opened.get(), &status, buffer.data(), static_cast<ULONG>(buffer.size()),
+      FileNameInformation);
+
+  EXPECT_EQ(STATUS_SUCCESS, result);
+  EXPECT_EQ(STATUS_SUCCESS, status.Status);
+  EXPECT_EQ(buffer.size(), status.Information);
+  const auto* info = reinterpret_cast<const FILE_NAME_INFORMATION*>(buffer.data());
+  EXPECT_EQ(first.FileNameLength, info->FileNameLength);
+  EXPECT_EQ(expected, std::wstring_view(info->FileName, expected.size()));
+  EXPECT_TRUE(std::filesystem::is_empty(data));
 }
 
 class LocalAdminShareTest : public NtCreateFileTest,
