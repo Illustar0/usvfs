@@ -136,6 +136,9 @@ std::vector<char> read_small_file(const path& file, bool binary)
 
   std::vector<char> content(static_cast<size_t>(size));
   content.resize(fread(content.data(), sizeof(char), content.size(), f));
+  if (ferror(f) != 0) {
+    throw_testWinFuncFailed("fread", file.string());
+  }
 
   return content;
 }
@@ -170,31 +173,62 @@ void delete_file(const path& file)
   }
 }
 
+static void unlink_directory(const path& directory)
+{
+  if (!::RemoveDirectoryW(directory.c_str())) {
+    const DWORD err = ::GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+      throw WinFuncFailedGenerator(err)("RemoveDirectoryW", directory.string());
+    }
+  }
+}
+
 void recursive_delete_files(const path& dpath)
 {
-  bool isDir = false;
-  if (!winapi::ex::wide::fileExists(dpath.c_str(), &isDir))
-    return;
-  if (!isDir)
-    delete_file(dpath);
-  else {
-    // dpath exists and its a directory:
-    std::vector<std::wstring> recurse;
-    for (const auto& f : winapi::ex::wide::quickFindFiles(dpath.c_str(), L"*")) {
-      if (f.fileName == L"." || f.fileName == L"..")
-        continue;
-      if (f.attributes & FILE_ATTRIBUTE_DIRECTORY)
-        recurse.push_back(f.fileName);
-      else
-        delete_file(dpath / f.fileName);
+  const DWORD attributes = ::GetFileAttributesW(dpath.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return;
     }
-    for (auto r : recurse)
-      recursive_delete_files(dpath / r);
-    if (!RemoveDirectoryW(dpath.c_str()))
-      throw_testWinFuncFailed("RemoveDirectory", dpath.string().c_str());
+    throw WinFuncFailedGenerator(err)("GetFileAttributesW", dpath.string());
   }
-  if (winapi::ex::wide::fileExists(dpath.c_str()))
+
+  const bool isDirectory    = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  const bool isReparsePoint = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  if (!isDirectory) {
+    delete_file(dpath);
+  } else if (isReparsePoint) {
+    unlink_directory(dpath);
+  } else {
+    std::vector<std::wstring> childDirectories;
+    for (const auto& entry : winapi::ex::wide::quickFindFiles(dpath.c_str(), L"*")) {
+      if (entry.fileName == L"." || entry.fileName == L"..") {
+        continue;
+      }
+      const auto childPath        = dpath / entry.fileName;
+      const bool isChildDirectory = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      const bool isChildReparse =
+          (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+      if (!isChildDirectory) {
+        delete_file(childPath);
+      } else if (isChildReparse) {
+        unlink_directory(childPath);
+      } else {
+        childDirectories.push_back(entry.fileName);
+      }
+    }
+    for (const auto& childName : childDirectories) {
+      recursive_delete_files(dpath / childName);
+    }
+    if (!::RemoveDirectoryW(dpath.c_str())) {
+      throw_testWinFuncFailed("RemoveDirectory", dpath.string());
+    }
+  }
+
+  if (::GetFileAttributesW(dpath.c_str()) != INVALID_FILE_ATTRIBUTES) {
     throw FuncFailed("delete_directory_tree", dpath.string().c_str());
+  }
 }
 
 void recursive_copy_files(const path& src_path, const path& dest_path, bool overwrite)
@@ -281,10 +315,14 @@ void TemporaryDirectory::clear()
     return dosPath.value().verbatimWin32Path();
   };
   while (!junctions.empty()) {
-    if (!::RemoveDirectoryW(verbatimPath(junctions.back()).c_str())) {
-      throw_testWinFuncFailed("RemoveDirectoryW");
-    }
+    const auto junction = verbatimPath(junctions.back());
     junctions.pop_back();
+    if (!::RemoveDirectoryW(junction.c_str())) {
+      const DWORD err = ::GetLastError();
+      if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+        throw WinFuncFailedGenerator(err)("RemoveDirectoryW");
+      }
+    }
   }
   std::filesystem::remove_all(verbatimPath(root));
   ownsRoot = false;

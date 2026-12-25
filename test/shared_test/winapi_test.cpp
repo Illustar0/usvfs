@@ -329,6 +329,68 @@ TEST(TemporaryDirectoryTest, ClearRemovesOnlyItsOwnLongTreeWithSamePrefix)
   EXPECT_TRUE(std::filesystem::exists(marker));
 }
 
+class RecursiveDeleteJunctionTest : public testing::Test
+{
+protected:
+  test::TemporaryDirectory targetDir{L"usvfs_target_"};
+  test::TemporaryDirectory treeDir{L"usvfs_tree_"};
+
+  void TearDown() override
+  {
+    treeDir.clear();
+    targetDir.clear();
+  }
+};
+
+TEST_F(RecursiveDeleteJunctionTest,
+       RecursiveDeleteUnlinksChildJunctionWithoutDeletingTargetContents)
+{
+  const auto keptFile = targetDir.root / L"keep.txt";
+  const auto ownFile  = treeDir.root / L"local.txt";
+  ASSERT_TRUE((std::ofstream(keptFile) << "keep").good());
+  ASSERT_TRUE((std::ofstream(ownFile) << "remove").good());
+  treeDir.createJunction(treeDir.root / L"link", targetDir.root);
+
+  test::recursive_delete_files(treeDir.root);
+
+  EXPECT_FALSE(std::filesystem::exists(treeDir.root));
+  EXPECT_TRUE(std::filesystem::exists(keptFile));
+}
+
+TEST_F(RecursiveDeleteJunctionTest, RecursiveDeleteOnDirectJunctionUnlinksOnlyLink)
+{
+  const auto keptFile = targetDir.root / L"keep.txt";
+  const auto link     = treeDir.root / L"link";
+  ASSERT_TRUE((std::ofstream(keptFile) << "keep").good());
+  treeDir.createJunction(link, targetDir.root);
+
+  test::recursive_delete_files(link);
+
+  EXPECT_EQ(INVALID_FILE_ATTRIBUTES, ::GetFileAttributesW(link.c_str()));
+  EXPECT_TRUE(std::filesystem::exists(treeDir.root));
+  EXPECT_TRUE(std::filesystem::exists(keptFile));
+}
+
+TEST(TestHelpersTest, ReadSmallFileThrowsOnReadErrorInsteadOfReturningTruncatedContent)
+{
+  test::TemporaryDirectory directory{L"usvfs_read_"};
+  const auto file                    = directory.root / L"locked.bin";
+  constexpr std::string_view payload = "locked payload";
+  ASSERT_TRUE((std::ofstream(file, std::ios::binary) << payload).good());
+  const HANDLE rawHandle =
+      ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, rawHandle);
+  const std::unique_ptr<void, decltype(&::CloseHandle)> lockHandle(rawHandle,
+                                                                   &::CloseHandle);
+  ASSERT_NE(FALSE,
+            ::LockFile(lockHandle.get(), 0, 0, static_cast<DWORD>(payload.size()), 0));
+
+  EXPECT_THROW(test::read_small_file(file), test::WinFuncFailed);
+
+  ::UnlockFile(lockHandle.get(), 0, 0, static_cast<DWORD>(payload.size()), 0);
+}
+
 class JunctionScanTest : public testing::Test
 {
 protected:
