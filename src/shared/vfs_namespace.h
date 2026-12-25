@@ -32,6 +32,19 @@ struct ScannedDirectory
   std::vector<ScannedDirectory> directories;
 };
 
+struct DirectoryMergeOptions
+{
+  struct DummyParent
+  {
+    std::wstring key;
+    std::wstring target;
+  };
+
+  bool createTarget = false;
+  bool failIfExists = false;
+  std::vector<DummyParent> dummyParents;
+};
+
 // The host stages one mount at a time. Attached namespaces pin the generation they
 // opened, even while the host builds the next one. Never acquire a HookContext
 // lock from here: publication can run under shared context access.
@@ -45,7 +58,8 @@ public:
   uint64_t session() const noexcept { return m_session; }
   VfsPublication ensurePublished();
   void clear();
-  bool mergeDirectory(const ScannedDirectory& directory, bool createTarget);
+  DWORD mergeDirectory(const ScannedDirectory& directory,
+                       const DirectoryMergeOptions& options);
 
   bool addFile(std::wstring_view path, std::wstring_view target, VfsNodeFlags flags = 0,
                bool overwrite = true);
@@ -92,6 +106,8 @@ private:
   std::optional<std::wstring> localTombstone(std::wstring_view path) const;
   std::optional<std::vector<DecodedChildEntry>>
   childrenOf(std::wstring_view path) const;
+  DWORD checkDirectoryMerge(const ScannedDirectory& directory,
+                            const DirectoryMergeOptions& options) const;
   bool setInverseLocked(std::wstring_view source, std::wstring_view target,
                         bool overwrite);
   bool upsertLocked(std::wstring_view path, std::wstring_view target,

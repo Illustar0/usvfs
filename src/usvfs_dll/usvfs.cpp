@@ -553,7 +553,8 @@ void WINAPI usvfsClearVirtualMappings()
 
 // A missing parent can be real below the last mapped directory. Dummies keep
 // that physical prefix for later links without redirecting opens.
-static bool assertPathExists(ush::VfsNamespace& vfs, std::wstring_view path)
+static DWORD checkLinkParents(ush::VfsNamespace& vfs, std::wstring_view path,
+                              ush::DirectoryMergeOptions* merge = nullptr)
 {
   ush::VfsPathComponents parts(path);
   auto name = parts.next();
@@ -563,7 +564,7 @@ static bool assertPathExists(ush::VfsNamespace& vfs, std::wstring_view path)
     const auto server = parts.next();
     const auto share  = parts.next();
     if (server.empty() || share.empty()) {
-      return false;
+      return ERROR_PATH_NOT_FOUND;
     }
     key = L"\\\\";
     key.append(server).push_back(L'\\');
@@ -573,7 +574,7 @@ static bool assertPathExists(ush::VfsNamespace& vfs, std::wstring_view path)
     key.append(name);
     if (const auto node = vfs.findNode(key)) {
       if (!(node->flags & ush::VFS_FLAG_DIRECTORY)) {
-        return false;
+        return ERROR_INVALID_DATA;
       }
       physical = node->target.empty() ? key : node->target;
     } else {
@@ -591,14 +592,18 @@ static bool assertPathExists(ush::VfsNamespace& vfs, std::wstring_view path)
       const auto attributes = ::GetFileAttributesW(ush::toWin32Path(physical).c_str());
       if (attributes == INVALID_FILE_ATTRIBUTES ||
           !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        return false;
+        return ERROR_PATH_NOT_FOUND;
       }
-      vfs.addDirectory(key, physical, ush::VFS_FLAG_DUMMY, false);
+      if (merge) {
+        merge->dummyParents.push_back({key, physical});
+      } else {
+        vfs.addDirectory(key, physical, ush::VFS_FLAG_DUMMY, false);
+      }
     }
     key.push_back(L'\\');
     name = next;
   }
-  return true;
+  return ERROR_SUCCESS;
 }
 
 // The key the redirection tree files `path`, a fully qualified path a caller links,
@@ -641,7 +646,7 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
   try {
     auto& vfs                 = context->vfs();
     const auto destinationKey = treeKeyOfLinkPath(destination);
-    if (!assertPathExists(vfs, destinationKey)) {
+    if (checkLinkParents(vfs, destinationKey) != ERROR_SUCCESS) {
       SetLastError(ERROR_PATH_NOT_FOUND);
       return FALSE;
     }
@@ -785,12 +790,17 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
         return FALSE;
       }
     }
-    if (!assertPathExists(vfs, root.destinationKey)) {
-      SetLastError(ERROR_PATH_NOT_FOUND);
+    ush::DirectoryMergeOptions options;
+    options.createTarget    = (flags & LINKFLAG_CREATETARGET) != 0;
+    options.failIfExists    = (flags & LINKFLAG_FAILIFEXISTS) != 0;
+    const DWORD parentError = checkLinkParents(vfs, root.destinationKey, &options);
+    if (parentError != ERROR_SUCCESS) {
+      SetLastError(parentError);
       return FALSE;
     }
-    if (!vfs.mergeDirectory(root, (flags & LINKFLAG_CREATETARGET) != 0)) {
-      SetLastError(ERROR_INVALID_DATA);
+    const DWORD mergeError = vfs.mergeDirectory(root, options);
+    if (mergeError != ERROR_SUCCESS) {
+      SetLastError(mergeError);
       return FALSE;
     }
     return TRUE;

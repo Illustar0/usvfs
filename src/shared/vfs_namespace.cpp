@@ -338,11 +338,80 @@ VfsNamespace::snapshotDirectory(std::wstring_view path) const
   return snapshot;
 }
 
-bool VfsNamespace::mergeDirectory(const ScannedDirectory& directory, bool createTarget)
+DWORD VfsNamespace::checkDirectoryMerge(const ScannedDirectory& directory,
+                                        const DirectoryMergeOptions& options) const
+{
+  const auto& key     = directory.destinationKey;
+  const auto existing = lookup(key);
+  if (!existing) {
+    return ERROR_SUCCESS;
+  }
+  if (options.failIfExists) {
+    return ERROR_FILE_EXISTS;
+  }
+  if (!(existing->flags & VFS_FLAG_DIRECTORY)) {
+    return options.createTarget ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+  }
+
+  const auto* staged = m_frozen ? nullptr : m_staging.findNode(key);
+  for (const auto& file : directory.files) {
+    if (staged) {
+      const auto child = staged->children.find(file.name);
+      if (child != staged->children.end() && !child->second->children.empty()) {
+        return ERROR_INVALID_DATA;
+      }
+    } else {
+      const auto path = childPath(key, file.name);
+      const auto node = lookup(path);
+      if (node && (node->flags & VFS_FLAG_DIRECTORY)) {
+        const auto children = childrenOf(path);
+        if (children && !children->empty()) {
+          return ERROR_INVALID_DATA;
+        }
+      }
+    }
+  }
+  for (const auto& child : directory.directories) {
+    const DWORD error = checkDirectoryMerge(child, options);
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+DWORD VfsNamespace::mergeDirectory(const ScannedDirectory& directory,
+                                   const DirectoryMergeOptions& options)
 {
   // Scan before taking this lock. Staging pointers are valid only until the next
   // clear or publication, and must never escape the merge.
   std::unique_lock lock(m_mutex);
+  VfsPathComponents parts(directory.destinationKey);
+  auto name = parts.next();
+  std::wstring prefix;
+  for (auto next = parts.next(); !next.empty(); next = parts.next()) {
+    prefix              = childPath(prefix, name);
+    const auto ancestor = lookup(prefix);
+    if (!ancestor) {
+      break;
+    }
+    if (!(ancestor->flags & VFS_FLAG_DIRECTORY)) {
+      return ERROR_INVALID_DATA;
+    }
+    name = next;
+  }
+  const DWORD error = checkDirectoryMerge(directory, options);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+
+  for (const auto& parent : options.dummyParents) {
+    if (!upsertLocked(parent.key, parent.target, VFS_FLAG_DIRECTORY | VFS_FLAG_DUMMY,
+                      false)) {
+      return ERROR_INVALID_DATA;
+    }
+  }
+  const bool createTarget = options.createTarget;
   const VfsNodeFlags flags =
       VFS_FLAG_DIRECTORY | (createTarget ? VFS_FLAG_CREATETARGET : 0);
   const auto merge = [&](auto& self, const ScannedDirectory& dir,
@@ -402,7 +471,7 @@ bool VfsNamespace::mergeDirectory(const ScannedDirectory& directory, bool create
     }
     return true;
   };
-  return merge(merge, directory, nullptr);
+  return merge(merge, directory, nullptr) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 
 bool VfsNamespace::upsertLocked(std::wstring_view path, std::wstring_view target,

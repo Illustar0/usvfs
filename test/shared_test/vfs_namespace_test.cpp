@@ -272,6 +272,60 @@ INSTANTIATE_TEST_SUITE_P(WriteModes, NamespaceStructureTest,
                                          NamespaceMode::PublishedHost,
                                          NamespaceMode::Attached));
 
+class DirectoryMergeTest : public NamespaceStructureTest
+{};
+
+TEST_P(DirectoryMergeTest, NestedConflictPreservesTombstoneAndInverse)
+{
+  ASSERT_TRUE(host.addDirectory(L"Data", L"original"));
+  ASSERT_TRUE(host.addFile(L"Data/sub", L"blocker"));
+  ASSERT_TRUE(host.addTombstone(L"Data/root_sibling.dll", L"deleted"));
+  ASSERT_TRUE(host.setInverse(L"mod/root_sibling.dll", L"previous"));
+  usvfs::shared::ScannedDirectory root{L"mod", L"mod", L"Data"};
+  root.files.push_back({L"root_sibling.dll", true});
+  root.directories.push_back({LR"(mod\sub)", LR"(mod\sub)", LR"(Data\sub)"});
+
+  checkNamespace([&](VfsNamespace& tree) {
+    EXPECT_EQ(ERROR_INVALID_DATA, tree.mergeDirectory(root, {}));
+
+    EXPECT_FALSE(tree.findNode(L"Data/root_sibling.dll"));
+    EXPECT_EQ(L"deleted", tree.findTombstone(L"Data/root_sibling.dll"));
+    EXPECT_EQ(L"previous", tree.findInverse(L"mod/root_sibling.dll"));
+    const auto blocker = tree.findNode(L"Data/sub");
+    ASSERT_TRUE(blocker);
+    EXPECT_EQ(L"blocker", blocker->target);
+    EXPECT_EQ(0, blocker->flags);
+  });
+}
+
+TEST_P(DirectoryMergeTest, FileAncestorBlocksCreateTarget)
+{
+  ASSERT_TRUE(host.addFile(L"Data/file", L"blocker"));
+  const usvfs::shared::ScannedDirectory root{L"mod", L"mod", LR"(Data\file\sub)"};
+
+  checkNamespace([&](VfsNamespace& tree) {
+    EXPECT_EQ(ERROR_INVALID_DATA, tree.mergeDirectory(root, {.createTarget = true}));
+
+    EXPECT_FALSE(tree.findNode(root.destinationKey));
+    const auto blocker = tree.findNode(L"Data/file");
+    ASSERT_TRUE(blocker);
+    EXPECT_EQ(L"blocker", blocker->target);
+    EXPECT_EQ(0, blocker->flags);
+  });
+}
+
+std::string namespaceModeName(const testing::TestParamInfo<NamespaceMode>& info)
+{
+  constexpr std::array names{"Staged", "Published", "Attached"};
+  return names[static_cast<size_t>(info.param)];
+}
+
+INSTANTIATE_TEST_SUITE_P(WriteModes, DirectoryMergeTest,
+                         testing::Values(NamespaceMode::Staging,
+                                         NamespaceMode::PublishedHost,
+                                         NamespaceMode::Attached),
+                         namespaceModeName);
+
 class RecreatedHostTest : public testing::TestWithParam<bool>
 {};
 

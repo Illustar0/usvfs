@@ -299,6 +299,21 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+TEST_F(VfsValidationTest, DirectoryMergeRejectsMissingParentWithoutAddingDummies)
+{
+  auto reader            = publish();
+  const auto destination = data / L"missing" / L"new";
+  ::SetLastError(ERROR_SUCCESS);
+
+  const BOOL linked = usvfsVirtualLinkDirectoryStatic(mod.c_str(), destination.c_str(),
+                                                      LINKFLAG_RECURSIVE);
+  const DWORD error = ::GetLastError();
+
+  EXPECT_EQ(FALSE, linked);
+  EXPECT_EQ(ERROR_PATH_NOT_FOUND, error);
+  expectMappingsUnchanged(reader);
+}
+
 TEST_F(VfsValidationTest, DumpRejectsDisconnectedVfs)
 {
   auto reader = publish();
@@ -513,6 +528,95 @@ protected:
     directory.clear();
   }
 };
+
+class DirectoryMergeConflictTest : public StaticDirectoryLinkTest,
+                                   public testing::WithParamInterface<bool>
+{
+protected:
+  const scanfs::path sub     = destination / L"sub";
+  const scanfs::path sibling = second / L"root_sibling.dll";
+  const scanfs::path keep    = first / L"keep.dll";
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(StaticDirectoryLinkTest::SetUp());
+    ASSERT_TRUE(scanfs::create_directory(second));
+    ASSERT_TRUE(std::ofstream(sibling).good());
+    ASSERT_TRUE(std::ofstream(keep).good());
+    ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic(first.c_str(), destination.c_str(), 0));
+    ASSERT_TRUE(
+        usvfsVirtualLinkFile(keep.c_str(), (destination / L"keep.dll").c_str(), 0));
+  }
+
+  void expectRejectedLink(unsigned int flags, DWORD expectedError)
+  {
+    if (GetParam()) {
+      publish();
+    }
+    ASSERT_FALSE(scanfs::exists(destination));
+    size_t size = 0;
+    ASSERT_FALSE(usvfsCreateVFSDump(nullptr, &size));
+    ASSERT_GT(size, 1u);
+    std::string before(size, '\0');
+    ASSERT_TRUE(usvfsCreateVFSDump(before.data(), &size));
+    before.pop_back();
+    ::SetLastError(ERROR_SUCCESS);
+
+    const BOOL linked =
+        usvfsVirtualLinkDirectoryStatic(second.c_str(), destination.c_str(), flags);
+    const DWORD error = ::GetLastError();
+
+    EXPECT_EQ(FALSE, linked);
+    EXPECT_EQ(expectedError, error);
+    auto reader = publish();
+    std::ostringstream after;
+    reader.dumpTree(after);
+    EXPECT_EQ(before, after.str());
+    EXPECT_EQ((destination / L"keep.dll").native(), reader.findInverse(keep.native()));
+    EXPECT_FALSE(reader.findNode((destination / L"root_sibling.dll").native()));
+    EXPECT_FALSE(reader.findInverse(sibling.native()));
+    EXPECT_FALSE(scanfs::exists(destination));
+  }
+};
+
+TEST_P(DirectoryMergeConflictTest, FailIfExistsRejectsVirtualRoot)
+{
+  expectRejectedLink(LINKFLAG_FAILIFEXISTS, ERROR_FILE_EXISTS);
+}
+
+TEST_P(DirectoryMergeConflictTest, FailIfExistsRejectsNestedVirtualDirectory)
+{
+  ASSERT_TRUE(
+      usvfsVirtualLinkDirectoryStatic((first / L"sub").c_str(), sub.c_str(), 0));
+  ASSERT_TRUE(scanfs::create_directory(second / L"sub"));
+
+  expectRejectedLink(LINKFLAG_RECURSIVE | LINKFLAG_FAILIFEXISTS, ERROR_FILE_EXISTS);
+}
+
+TEST_P(DirectoryMergeConflictTest, DirectoryOverFilePreservesSiblings)
+{
+  const auto file = first / L"blocker.txt";
+  ASSERT_TRUE(std::ofstream(file).good());
+  ASSERT_TRUE(usvfsVirtualLinkFile(file.c_str(), sub.c_str(), 0));
+  ASSERT_TRUE(scanfs::create_directory(second / L"sub"));
+
+  expectRejectedLink(LINKFLAG_RECURSIVE, ERROR_INVALID_DATA);
+}
+
+TEST_P(DirectoryMergeConflictTest, FileOverNonEmptyDirectoryPreservesSiblings)
+{
+  ASSERT_TRUE(std::ofstream(first / L"sub" / L"leaf.txt").good());
+  ASSERT_TRUE(usvfsVirtualLinkDirectoryStatic((first / L"sub").c_str(), sub.c_str(),
+                                              LINKFLAG_RECURSIVE));
+  ASSERT_TRUE(std::ofstream(second / L"sub").good());
+
+  expectRejectedLink(LINKFLAG_RECURSIVE, ERROR_INVALID_DATA);
+}
+
+INSTANTIATE_TEST_SUITE_P(Mount, DirectoryMergeConflictTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Published" : "Staged";
+                         });
 
 TEST_F(StaticDirectoryLinkTest, SkipsJunctionBackToModRootButKeepsRealDescendants)
 {
