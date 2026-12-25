@@ -3,11 +3,13 @@
 #include <array>
 #include <iostream>
 #include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
 
 #include <hooks/ntdll.h>
 #include <shmlogger.h>
+#include <unicodestring.h>
 #include <usvfs.h>
 
 // a real file on disc that has to exist
@@ -56,7 +58,7 @@ public:
   void SetUp() override
   {
     auto params = defaultUsvfsParams();
-    usvfsConnectVFS(params.get());
+    ASSERT_TRUE(usvfsConnectVFS(params.get()));
     SHMLogger::create("usvfs");
   }
 
@@ -84,23 +86,11 @@ public:
 inline HANDLE hooked_NtOpenFile(LPCWSTR path, ACCESS_MASK accessMask, ULONG shareAccess,
                                 ULONG openOptions)
 {
-  constexpr size_t BUFFER_SIZE = 2048;
-  IO_STATUS_BLOCK statusBlock;
-  OBJECT_ATTRIBUTES attributes;
-  attributes.SecurityDescriptor       = 0;
-  attributes.SecurityQualityOfService = 0;
-  attributes.RootDirectory            = 0;
-  attributes.Attributes               = 0;
-  attributes.Length                   = sizeof(OBJECT_ATTRIBUTES);
-
-  WCHAR stringBuffer[BUFFER_SIZE];
-  UNICODE_STRING string;
-  string.Buffer = stringBuffer;
-  lstrcpyW(stringBuffer, L"\\??\\");
-  lstrcatW(stringBuffer, path);
-  string.Length         = static_cast<USHORT>(lstrlenW(stringBuffer) * 2);
-  string.MaximumLength  = BUFFER_SIZE;
-  attributes.ObjectName = &string;
+  IO_STATUS_BLOCK statusBlock{};
+  usvfs::UnicodeString objectName(std::wstring(LR"(\??\)") + path);
+  OBJECT_ATTRIBUTES attributes{};
+  attributes.Length     = sizeof(OBJECT_ATTRIBUTES);
+  attributes.ObjectName = static_cast<PUNICODE_STRING>(objectName);
 
   HANDLE ret = INVALID_HANDLE_VALUE;
   if (usvfs::hook_NtOpenFile(&ret, accessMask, &attributes, &statusBlock, shareAccess,
