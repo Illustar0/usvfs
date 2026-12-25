@@ -727,7 +727,10 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     rerouter.updateResult(callContext, res == STATUS_SUCCESS);
 
     if (res == STATUS_SUCCESS && rerouter.newReroute()) {
-      rerouter.insertMapping(WRITE_CONTEXT());
+      const bool isDirectory = (CreateOptions & FILE_DIRECTORY_FILE) != 0 ||
+                               ((CreateOptions & FILE_NON_DIRECTORY_FILE) == 0 &&
+                                pathIsDirectory(rerouter.fileName()));
+      rerouter.insertMapping(WRITE_CONTEXT(), isDirectory);
     }
 
     if (rerouter.wasRerouted() || rerouter.changedError() ||

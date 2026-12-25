@@ -756,6 +756,62 @@ TEST_F(NtCreateFileTest, OpenIfWritesToCreateTargetAndOpenExistingReadsItBack)
   expectContents("new");
 }
 
+class DirectoryMappingTest : public NtCreateFileTest,
+                             public testing::WithParamInterface<bool>
+{
+protected:
+  const test::path overwrite = temporary.root / L"overwrite";
+  const test::path target    = overwrite / L"created_dir";
+  ULONG disposition          = fileCreate;
+  ULONG type                 = FILE_DIRECTORY_FILE;
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(NtCreateFileTest::SetUp());
+    ASSERT_TRUE(std::filesystem::create_directory(overwrite));
+    ASSERT_TRUE(context->vfs().addDirectory(data.native(), overwrite.native() + L"\\",
+                                            usvfs::shared::VFS_FLAG_CREATETARGET));
+    if (GetParam()) {
+      ASSERT_TRUE(std::filesystem::create_directory(target));
+      disposition = fileOpenIf;
+      type        = 0;
+    }
+  }
+};
+
+TEST_P(DirectoryMappingTest, RegistersDirectoryAndMapsCreatedChild)
+{
+  const auto directory = data / L"created_dir";
+  const auto child     = directory / L"child.ini";
+  const auto file      = target / L"child.ini";
+
+  ASSERT_EQ(STATUS_SUCCESS, open(LR"(\??\)" + directory.native(), disposition, type));
+  const auto result = open(LR"(\??\)" + child.native(), fileCreate);
+
+  EXPECT_EQ(STATUS_SUCCESS, result);
+  EXPECT_TRUE(std::filesystem::is_empty(data));
+  EXPECT_TRUE(std::filesystem::is_directory(target));
+  const auto node = context->vfs().findNode(directory.native());
+  ASSERT_TRUE(node);
+  EXPECT_EQ(usvfs::shared::VFS_FLAG_DIRECTORY | usvfs::shared::VFS_FLAG_CREATETARGET,
+            node->flags);
+  EXPECT_EQ(target.native() + L"\\", node->target);
+  expectDirectory(data, {L"created_dir"});
+  expectDirectory(directory, {L"child.ini"});
+  ASSERT_TRUE(std::filesystem::is_regular_file(file));
+  EXPECT_EQ(0u, std::filesystem::file_size(file));
+  const auto childNode = context->vfs().findNode(child.native());
+  ASSERT_TRUE(childNode);
+  EXPECT_EQ(file.native(), childNode->target);
+  EXPECT_EQ(0, childNode->flags);
+}
+
+INSTANTIATE_TEST_SUITE_P(CreateTarget, DirectoryMappingTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "OpenExistingWithoutType"
+                                             : "CreateDirectory";
+                         });
+
 TEST_F(NtCreateFileTest, ListsPhysicalAndMappedChildrenTogether)
 {
   ASSERT_TRUE(std::ofstream(data / L"disk.txt").good());
