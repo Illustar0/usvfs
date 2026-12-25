@@ -20,8 +20,11 @@
 #include "tvfs_test.h"
 #include <exceptionex.h>
 #include <fstream>
+#include <limits>
 #include <sharedparameters.h>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <test_helpers.h>
 #include <usvfsparametersprivate.h>
 #include <vfs_namespace.h>
@@ -50,6 +53,102 @@ ush::VfsNamespace publish(const char* instance = defaultUsvfsParams()->instanceN
   EXPECT_NE('\0', name[0]);
   return attach(instance);
 }
+
+class VfsDumpTest : public USVFSTest
+{
+protected:
+  test::TemporaryDirectory temporary{L"usvfs_dump_"};
+  std::string dump;
+
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(USVFSTest::SetUp());
+    ASSERT_TRUE(usvfsCreateVFS(defaultUsvfsParams().get()));
+    const auto source = temporary.root / L"source.ini";
+    const auto mapped = temporary.root / L"mapped.ini";
+    ASSERT_TRUE(std::ofstream(source).good());
+    ASSERT_TRUE(usvfsVirtualLinkFile(source.c_str(), mapped.c_str(), 0));
+    std::ostringstream output;
+    publish().dumpTree(output);
+    dump = output.str();
+    ASSERT_FALSE(dump.empty());
+  }
+
+  void TearDown() override
+  {
+    usvfsDisconnectVFS();
+    USVFSTest::TearDown();
+  }
+};
+
+class VfsDumpSizeQueryTest : public VfsDumpTest,
+                             public testing::WithParamInterface<size_t>
+{};
+
+TEST_P(VfsDumpSizeQueryTest, NullBufferReportsSizeIncludingTerminator)
+{
+  size_t size = GetParam();
+
+  const BOOL result = usvfsCreateVFSDump(nullptr, &size);
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(dump.size() + 1, size);
+}
+
+INSTANTIATE_TEST_SUITE_P(InitialCapacity, VfsDumpSizeQueryTest,
+                         testing::Values(size_t{0}, std::numeric_limits<size_t>::max()),
+                         [](const testing::TestParamInfo<size_t>& info) {
+                           return info.param == 0 ? "Zero" : "MoreThanRequired";
+                         });
+
+TEST_F(VfsDumpTest, ZeroCapacityLeavesBufferUntouched)
+{
+  char buffer = '#';
+  size_t size = 0;
+
+  const BOOL result = usvfsCreateVFSDump(&buffer, &size);
+
+  EXPECT_EQ(FALSE, result);
+  EXPECT_EQ(dump.size() + 1, size);
+  EXPECT_EQ('#', buffer);
+}
+
+struct VfsDumpBufferCase
+{
+  const char* name;
+  size_t bytesBeyondText;
+  size_t omittedBytes;
+  BOOL success;
+};
+
+class VfsDumpBufferTest : public VfsDumpTest,
+                          public testing::WithParamInterface<VfsDumpBufferCase>
+{};
+
+TEST_P(VfsDumpBufferTest, TerminatesTheFittingTextAndReportsFullSize)
+{
+  const auto& scenario = GetParam();
+  const auto capacity  = dump.size() + scenario.bytesBeyondText;
+  const auto expected  = dump.substr(0, dump.size() - scenario.omittedBytes);
+  std::string buffer(capacity + 1, '#');
+  size_t size = capacity;
+
+  const BOOL result = usvfsCreateVFSDump(buffer.data(), &size);
+
+  EXPECT_EQ(scenario.success, result);
+  EXPECT_EQ(dump.size() + 1, size);
+  EXPECT_EQ(expected, std::string_view(buffer.data(), expected.size()));
+  EXPECT_EQ('\0', buffer[expected.size()]);
+  EXPECT_EQ('#', buffer[capacity]);
+}
+
+INSTANTIATE_TEST_SUITE_P(Capacity, VfsDumpBufferTest,
+                         testing::Values(VfsDumpBufferCase{"OneByteShort", 0, 1, FALSE},
+                                         VfsDumpBufferCase{"ExactFit", 1, 0, TRUE},
+                                         VfsDumpBufferCase{"ExtraSpace", 2, 0, TRUE}),
+                         [](const testing::TestParamInfo<VfsDumpBufferCase>& info) {
+                           return info.param.name;
+                         });
 
 TEST_F(USVFSTest, RecreatingLongNamedVfsKeepsPreviousReadersIsolated)
 {

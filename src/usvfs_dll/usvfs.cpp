@@ -838,12 +838,13 @@ BOOL WINAPI usvfsCreateVFSDump(LPSTR buffer, size_t* size)
   assert(size != nullptr);
   std::ostringstream output;
   context->vfs().dumpTree(output);
-  std::string str = output.str();
-  if ((buffer != NULL) && (*size > 0)) {
+  const auto str        = output.str();
+  const size_t required = str.size() + 1;
+  const bool success    = buffer != nullptr && *size >= required;
+  if (buffer != nullptr && *size > 0) {
     strncpy_s(buffer, *size, str.c_str(), _TRUNCATE);
   }
-  bool success = *size >= str.length();
-  *size        = str.length();
+  *size = required;
   return success ? TRUE : FALSE;
 }
 
