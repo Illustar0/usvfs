@@ -20,6 +20,7 @@
 #include "tvfs_test.h"
 #include <exceptionex.h>
 #include <fstream>
+#include <hooks/kernel32.h>
 #include <limits>
 #include <sharedparameters.h>
 #include <sstream>
@@ -715,5 +716,75 @@ TEST_F(StaticDirectoryLinkTest, RejectsExistingFileInPlaceOfNestedDirectory)
   const DWORD error = ::GetLastError();
   EXPECT_FALSE(linked);
   EXPECT_EQ(ERROR_INVALID_DATA, error);
+}
+
+TEST_F(USVFSTestAuto, CannotCreateLinkToFileInNonexistantDirectory)
+{
+  ASSERT_EQ(FALSE, usvfsVirtualLinkFile(
+                       REAL_FILEW, L"c:/this_directory_shouldnt_exist/np.exe", FALSE));
+}
+
+TEST_F(USVFSTestAuto, CanCreateMultipleLinks)
+{
+  static LPCWSTR outFile            = LR"(C:\np.exe)";
+  static LPCWSTR outDir             = LR"(C:\logs)";
+  static LPCWSTR outDirCanonizeTest = LR"(C:\.\not/../logs\.\a\.\b\.\c\..\.\..\.\..\)";
+  ASSERT_EQ(TRUE, usvfsVirtualLinkFile(REAL_FILEW, outFile, 0));
+  ASSERT_EQ(TRUE, usvfsVirtualLinkDirectoryStatic(REAL_DIRW, outDir, 0));
+
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, usvfs::hook_GetFileAttributesW(outFile));
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, usvfs::hook_GetFileAttributesW(outDir));
+  ASSERT_EQ(0UL, usvfs::hook_GetFileAttributesW(outFile) & FILE_ATTRIBUTE_DIRECTORY);
+  ASSERT_NE(0UL, usvfs::hook_GetFileAttributesW(outDir) & FILE_ATTRIBUTE_DIRECTORY);
+  ASSERT_NE(0UL, usvfs::hook_GetFileAttributesW(outDirCanonizeTest) &
+                     FILE_ATTRIBUTE_DIRECTORY);
+}
+
+TEST_F(USVFSTestAuto, FileLinkedThroughShortNamePathIsFoundThroughBothForms)
+{
+  const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);
+  if (shortDirectory == ALIASED_DIRW) {
+    GTEST_SKIP() << ALIASED_DIRW << " has no 8.3 alias";
+  }
+  const std::wstring shortFile = shortDirectory + L"\\" + ALIASED_DIR_FILE_NAMEW;
+
+  ASSERT_EQ(TRUE, usvfsVirtualLinkFile(REAL_FILEW, shortFile.c_str(), 0));
+
+  const DWORD attributes = ::GetFileAttributesW(REAL_FILEW);
+  EXPECT_EQ(attributes, usvfs::hook_GetFileAttributesW(ALIASED_DIR_FILEW));
+  EXPECT_EQ(attributes, usvfs::hook_GetFileAttributesW(shortFile.c_str()));
+}
+
+TEST_F(USVFSTestAuto, DirectoryLinkedThroughShortNamePathIsListedThroughBothForms)
+{
+  usvfsInitLogging();
+  const std::wstring shortDirectory = shortPathOf(ALIASED_DIRW);
+  if (shortDirectory == ALIASED_DIRW) {
+    GTEST_SKIP() << ALIASED_DIRW << " has no 8.3 alias";
+  }
+  test::TemporaryDirectory source{L"usvfs_short_link_"};
+  ASSERT_TRUE(std::ofstream(source.root / L"linked.ini").good());
+  constexpr LPCWSTR LINK_NAME = L"\\usvfs_short_name_link";
+
+  ASSERT_EQ(TRUE, usvfsVirtualLinkDirectoryStatic(source.root.c_str(),
+                                                  (shortDirectory + LINK_NAME).c_str(),
+                                                  LINKFLAG_RECURSIVE));
+
+  for (const std::wstring& directory : {std::wstring(ALIASED_DIRW), shortDirectory}) {
+    SCOPED_TRACE(directory);
+    HANDLE hdl = hooked_NtOpenFile((directory + LINK_NAME).c_str(), FILE_GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_NE(INVALID_HANDLE_VALUE, hdl);
+
+    IO_STATUS_BLOCK status;
+    char buffer[1024];
+    usvfs::UnicodeString fileName(L"linked.ini");
+    EXPECT_EQ(STATUS_SUCCESS, usvfs::hook_NtQueryDirectoryFile(
+                                  hdl, nullptr, nullptr, nullptr, &status, buffer,
+                                  sizeof(buffer), FileDirectoryInformation, TRUE,
+                                  static_cast<PUNICODE_STRING>(fileName), TRUE));
+    usvfs::hook_NtClose(hdl);
+  }
 }
 }  // namespace

@@ -13,8 +13,24 @@
 #include <usvfs.h>
 
 // a real file on disc that has to exist
-inline LPCSTR REAL_FILEA  = "C:/windows/notepad.exe";
-inline LPCWSTR REAL_FILEW = L"C:/windows/notepad.exe";
+inline constexpr LPCWSTR REAL_FILEW = L"C:/windows/notepad.exe";
+inline constexpr LPCWSTR REAL_DIRW  = L"C:/windows/Logs";
+
+// a real directory with an 8.3 alias on most volumes; the tests that need an alias
+// skip where it has none
+inline constexpr LPCWSTR ALIASED_DIRW           = L"C:\\Program Files";
+inline constexpr LPCWSTR ALIASED_DIR_FILE_NAMEW = L"usvfs_short_name.exe";
+inline constexpr LPCWSTR ALIASED_DIR_FILEW = L"C:\\Program Files\\usvfs_short_name.exe";
+
+// the 8.3 form of a real path, which is the path itself without aliases
+inline std::wstring shortPathOf(LPCWSTR path)
+{
+  std::array<wchar_t, MAX_PATH> buffer{};
+  const DWORD length =
+      ::GetShortPathNameW(path, buffer.data(), static_cast<DWORD>(buffer.size()));
+  return length > 0 && length < buffer.size() ? std::wstring(buffer.data(), length)
+                                              : std::wstring(path);
+}
 
 inline auto defaultUsvfsParams(const char* instanceName = "usvfs_test")
 {
