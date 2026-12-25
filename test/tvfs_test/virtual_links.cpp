@@ -519,7 +519,7 @@ protected:
 
   void SetUp() override
   {
-    USVFSTestAuto::SetUp();
+    ASSERT_NO_FATAL_FAILURE(USVFSTestAuto::SetUp());
     ASSERT_TRUE(scanfs::create_directories(first / L"sub"));
   }
 

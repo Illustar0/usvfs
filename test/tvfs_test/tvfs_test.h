@@ -49,23 +49,28 @@ inline auto defaultUsvfsParams(const char* instanceName = "usvfs_test")
 class USVFSTest : public testing::Test
 {
 public:
-  void SetUp()
+  void SetUp() override
   {
     SHMLogger::create("usvfs");
+    m_hasLogger = true;
     // need to initialize logging in the context of the dll
     usvfsInitLogging();
   }
 
-  void TearDown()
+  void TearDown() override
   {
-    std::array<char, 1024> buffer;
-    while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
-      std::cout << buffer.data() << std::endl;
+    if (m_hasLogger && SHMLogger::isInstantiated()) {
+      std::array<char, 1024> buffer;
+      while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
+        std::cout << buffer.data() << std::endl;
+      }
+      SHMLogger::free();
     }
-    SHMLogger::free();
+    m_hasLogger = false;
   }
 
 private:
+  bool m_hasLogger = false;
 };
 
 class USVFSTestAuto : public testing::Test
@@ -75,18 +80,30 @@ public:
   {
     auto params = defaultUsvfsParams();
     ASSERT_TRUE(usvfsConnectVFS(params.get()));
+    m_isConnected = true;
     SHMLogger::create("usvfs");
+    m_hasLogger = true;
   }
 
   void TearDown() override
   {
-    usvfsDisconnectVFS();
-    std::array<char, 1024> buffer;
-    while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
-      std::cout << buffer.data() << std::endl;
+    if (m_isConnected) {
+      usvfsDisconnectVFS();
+      m_isConnected = false;
     }
-    SHMLogger::free();
+    if (m_hasLogger && SHMLogger::isInstantiated()) {
+      std::array<char, 1024> buffer;
+      while (SHMLogger::instance().tryGet(buffer.data(), buffer.size())) {
+        std::cout << buffer.data() << std::endl;
+      }
+      SHMLogger::free();
+    }
+    m_hasLogger = false;
   }
+
+private:
+  bool m_isConnected = false;
+  bool m_hasLogger   = false;
 };
 
 // small wrapper to call usvfs::hook_NtOpenFile with a path
